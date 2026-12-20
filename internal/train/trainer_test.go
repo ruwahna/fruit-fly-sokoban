@@ -181,3 +181,43 @@ func TestTrainerStabilizedFeaturesShapingBatchAndRandomEval(t *testing.T) {
 		t.Fatalf("unexpected random baseline result: %+v", rb)
 	}
 }
+
+func TestRawRewardExcludesShaping(t *testing.T) {
+	b, err := sokoban.Load("level07")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(shaping float64) []train.Metric {
+		ext := features.New(1, 32)
+		tr := &train.Trainer{
+			Levels:    []train.Level{{Name: "level07", Board: b}},
+			Extractor: ext.Extract,
+			Policy:    readout.New(ext.Dimension()),
+			Config: train.Config{Episodes: 6, MaxSteps: 30, LearningRate: 0.01, Gamma: 0.9,
+				Seed: 1, Neurons: 32, ShapingScale: shaping},
+		}
+		metrics, err := tr.Fit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return metrics
+	}
+	for _, m := range run(0) {
+		if m.RawReward != m.Reward {
+			t.Fatalf("episode %d: without shaping raw_reward %v != reward %v", m.Episode, m.RawReward, m.Reward)
+		}
+	}
+	differs := false
+	for _, m := range run(2) {
+		// Unshaped step rewards are integers (-1, -2, +100, -10).
+		if m.RawReward != float64(int(m.RawReward)) {
+			t.Fatalf("episode %d: raw_reward %v is not an unshaped total", m.Episode, m.RawReward)
+		}
+		if m.RawReward != m.Reward {
+			differs = true
+		}
+	}
+	if !differs {
+		t.Fatal("expected shaping to change the shaped reward of at least one episode")
+	}
+}

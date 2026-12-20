@@ -41,9 +41,13 @@ type Level struct {
 }
 
 type Metric struct {
-	Episode    int     `json:"episode"`
-	Level      string  `json:"level,omitempty"`
-	Reward     float64 `json:"reward"`
+	Episode int     `json:"episode"`
+	Level   string  `json:"level,omitempty"`
+	Reward  float64 `json:"reward"`
+	// RawReward is the episode reward without the potential-based shaping term,
+	// on the same scale as the evaluation reward (comparable across gamma and
+	// shaping settings).
+	RawReward  float64 `json:"raw_reward"`
 	Steps      int     `json:"steps"`
 	Success    bool    `json:"success"`
 	Deadlock   bool    `json:"deadlock"`
@@ -172,6 +176,7 @@ func (t *Trainer) Fit() ([]Metric, error) {
 		var legals [][]game.Action
 		stepRewards := []float64{}
 		reward := 0.0
+		rawReward := 0.0
 		steps := 0
 		success, deadlock, loop, timeout := false, false, false, false
 		for step := 0; step < t.Config.MaxSteps; step++ {
@@ -190,6 +195,7 @@ func (t *Trainer) Fit() ([]Metric, error) {
 			if len(legal) == 0 {
 				deadlock = true
 				reward -= 10
+				rawReward -= 10
 				if len(stepRewards) > 0 {
 					stepRewards[len(stepRewards)-1] -= 10
 				}
@@ -222,6 +228,7 @@ func (t *Trainer) Fit() ([]Metric, error) {
 			if !moved || visits[nextKey] > 1 {
 				stepReward = -2.0
 			}
+			rawReward += stepReward
 			if t.Config.ShapingScale > 0 {
 				phiCur := -t.Config.ShapingScale * float64(board.MinBoxTargetDistance(state))
 				phiNext := -t.Config.ShapingScale * float64(board.MinBoxTargetDistance(next))
@@ -229,6 +236,7 @@ func (t *Trainer) Fit() ([]Metric, error) {
 			}
 			if board.Won(next) {
 				stepReward += 100
+				rawReward += 100
 				reward += stepReward
 				stepRewards = append(stepRewards, stepReward)
 				success = true
@@ -238,6 +246,7 @@ func (t *Trainer) Fit() ([]Metric, error) {
 			state = next
 			if board.Deadlocked(state) {
 				stepReward -= 10
+				rawReward -= 10
 				reward += stepReward
 				stepRewards = append(stepRewards, stepReward)
 				deadlock = true
@@ -245,6 +254,7 @@ func (t *Trainer) Fit() ([]Metric, error) {
 			}
 			if !moved || visits[nextKey] >= maxStateVisits {
 				stepReward -= 10
+				rawReward -= 10
 				reward += stepReward
 				stepRewards = append(stepRewards, stepReward)
 				loop = true
@@ -272,6 +282,7 @@ func (t *Trainer) Fit() ([]Metric, error) {
 			Episode:    ep,
 			Level:      lvl.Name,
 			Reward:     reward,
+			RawReward:  rawReward,
 			Steps:      steps,
 			Success:    success,
 			Deadlock:   deadlock,
@@ -319,9 +330,9 @@ func WriteMetrics(output string, metrics []Metric) error {
 	}
 	defer f.Close()
 	w := csv.NewWriter(f)
-	_ = w.Write([]string{"episode", "level", "reward", "steps", "success", "deadlock", "loop", "timeout", "duration_ms"})
+	_ = w.Write([]string{"episode", "level", "reward", "steps", "success", "deadlock", "loop", "timeout", "duration_ms", "raw_reward"})
 	for _, m := range metrics {
-		_ = w.Write([]string{fmt.Sprint(m.Episode), m.Level, fmt.Sprint(m.Reward), fmt.Sprint(m.Steps), fmt.Sprint(m.Success), fmt.Sprint(m.Deadlock), fmt.Sprint(m.Loop), fmt.Sprint(m.Timeout), fmt.Sprint(m.DurationMS)})
+		_ = w.Write([]string{fmt.Sprint(m.Episode), m.Level, fmt.Sprint(m.Reward), fmt.Sprint(m.Steps), fmt.Sprint(m.Success), fmt.Sprint(m.Deadlock), fmt.Sprint(m.Loop), fmt.Sprint(m.Timeout), fmt.Sprint(m.DurationMS), fmt.Sprint(m.RawReward)})
 	}
 	w.Flush()
 	if e = w.Error(); e != nil {
