@@ -1,3 +1,6 @@
 results/*
 data/raw/*
 data/conectome/*
+fly.exe
+__pycache__/
+*.pyc

@@ -25,13 +25,15 @@ type RandomResult struct {
 }
 
 type Result struct {
-	Level          string        `json:"level,omitempty"`
-	Success        bool          `json:"success"`
-	Deadlock       bool          `json:"deadlock"`
-	Loop           bool          `json:"loop,omitempty"`
-	Timeout        bool          `json:"timeout"`
-	Reward         float64       `json:"reward"`
-	Steps          int           `json:"steps"`
+	Level    string  `json:"level,omitempty"`
+	Success  bool    `json:"success"`
+	Deadlock bool    `json:"deadlock"`
+	Loop     bool    `json:"loop,omitempty"`
+	Timeout  bool    `json:"timeout"`
+	Reward   float64 `json:"reward"`
+	Steps    int     `json:"steps"`
+	// Actions is the greedy action sequence taken (UP/DOWN/LEFT/RIGHT).
+	Actions        []string      `json:"actions,omitempty"`
 	InferenceMS    int64         `json:"inference_ms"`
 	SeenInTraining *bool         `json:"seen_in_training,omitempty"`
 	RandomBaseline *RandomResult `json:"random_baseline,omitempty"`
@@ -137,6 +139,7 @@ func RunWithVisits(board sokoban.Board, p *readout.Policy, f *features.Extractor
 	s := board.Start()
 	visits := map[string]int{board.Key(s): 1}
 	reward := 0.0
+	actions := []string{}
 	start := time.Now()
 	for step := 0; step < max; step++ {
 		x, e := f.Extract(board, s)
@@ -150,6 +153,7 @@ func RunWithVisits(board sokoban.Board, p *readout.Policy, f *features.Extractor
 				Deadlock:    true,
 				Reward:      reward - 10,
 				Steps:       step,
+				Actions:     actions,
 				InferenceMS: time.Since(start).Milliseconds(),
 			}, nil
 		}
@@ -167,6 +171,7 @@ func RunWithVisits(board sokoban.Board, p *readout.Policy, f *features.Extractor
 		if e != nil {
 			return Result{}, e
 		}
+		actions = append(actions, a.String())
 		nextKey := board.Key(next)
 		visits[nextKey]++
 		if !moved || visits[nextKey] > 1 {
@@ -180,6 +185,7 @@ func RunWithVisits(board sokoban.Board, p *readout.Policy, f *features.Extractor
 				Success:     true,
 				Reward:      reward + 100,
 				Steps:       step + 1,
+				Actions:     actions,
 				InferenceMS: time.Since(start).Milliseconds(),
 			}, nil
 		}
@@ -189,6 +195,7 @@ func RunWithVisits(board sokoban.Board, p *readout.Policy, f *features.Extractor
 				Deadlock:    true,
 				Reward:      reward - 10,
 				Steps:       step + 1,
+				Actions:     actions,
 				InferenceMS: time.Since(start).Milliseconds(),
 			}, nil
 		}
@@ -198,6 +205,7 @@ func RunWithVisits(board sokoban.Board, p *readout.Policy, f *features.Extractor
 				Loop:        true,
 				Reward:      reward - 10,
 				Steps:       step + 1,
+				Actions:     actions,
 				InferenceMS: time.Since(start).Milliseconds(),
 			}, nil
 		}
@@ -207,6 +215,7 @@ func RunWithVisits(board sokoban.Board, p *readout.Policy, f *features.Extractor
 		Timeout:     true,
 		Reward:      reward,
 		Steps:       max,
+		Actions:     actions,
 		InferenceMS: time.Since(start).Milliseconds(),
 	}, nil
 }

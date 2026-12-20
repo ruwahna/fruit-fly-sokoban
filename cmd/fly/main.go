@@ -45,12 +45,18 @@ func main() {
 		playCommand(os.Args[2:])
 	case "web":
 		webCommand(os.Args[2:])
+	case "levels":
+		levelsCommand(os.Args[2:])
+	case "sweep":
+		sweepCommand(os.Args[2:])
 	default:
 		usage()
 	}
 }
 
-func usage() { fmt.Println("fly {games|download|build|features|train|eval|play|web} [options]") }
+func usage() {
+	fmt.Println("fly {games|levels|download|build|features|train|eval|sweep|play|web} [options]")
+}
 
 func extractConfigPath(args []string) string {
 	path := config.DefaultPath
@@ -231,8 +237,14 @@ func loadLevels(levelsDir, levelSpec, levelsSpec string) ([]train.Level, error) 
 }
 
 func extractor(cf commonFlags) (*features.Extractor, error) {
+	return extractorForSeed(cf, *cf.seed)
+}
+
+// extractorForSeed builds the feature extractor; seed only affects the random
+// lightweight network (the connectome is deterministic).
+func extractorForSeed(cf commonFlags, seed int64) (*features.Extractor, error) {
 	if *cf.mode == "lightweight" {
-		return features.New(*cf.seed, *cf.neurons), nil
+		return features.New(seed, *cf.neurons), nil
 	}
 	if *cf.mode != "connectome" {
 		return nil, fmt.Errorf("unknown network mode %q", *cf.mode)
@@ -249,6 +261,61 @@ func extractor(cf commonFlags) (*features.Extractor, error) {
 	})
 }
 
+// trainFlags are the training options shared by `fly train` and `fly sweep`.
+type trainFlags struct {
+	episodes     *int
+	lr           *float64
+	gamma        *float64
+	maxVisits    *int
+	shaping      *float64
+	normFeatures *bool
+	topK         *int
+	normAdv      *bool
+	batchEps     *int
+	entropyCoef  *float64
+	tempStart    *float64
+	tempEnd      *float64
+	hiddenDim    *int
+}
+
+func registerTrainFlags(fs *flag.FlagSet, appCfg config.Config) trainFlags {
+	return trainFlags{
+		episodes:     fs.Int("episodes", appCfg.Episodes, "training episodes"),
+		lr:           fs.Float64("learning-rate", appCfg.LearningRate, "policy learning rate"),
+		gamma:        fs.Float64("gamma", appCfg.Gamma, "discount factor"),
+		maxVisits:    fs.Int("max-state-visits", appCfg.MaxStateVisits, "maximum visits to the same state before loop termination"),
+		shaping:      fs.Float64("shaping-scale", appCfg.ShapingScale, "potential-based box-target distance reward shaping scale (0 disables)"),
+		normFeatures: fs.Bool("normalize-features", appCfg.NormalizeFeatures, "standardize features online and mask silent/constant neurons"),
+		topK:         fs.Int("top-k-features", appCfg.TopKFeatures, "keep only top-K highest-variance neurons when normalizing (0 keeps all varying)"),
+		normAdv:      fs.Bool("normalize-advantage", appCfg.NormalizeAdvantage, "normalize policy advantages per update batch"),
+		batchEps:     fs.Int("batch-episodes", appCfg.BatchEpisodes, "number of episodes accumulated per policy update"),
+		entropyCoef:  fs.Float64("entropy-coef", appCfg.EntropyCoef, "entropy regularization bonus coefficient"),
+		tempStart:    fs.Float64("temp-start", appCfg.TempStart, "initial softmax sampling temperature"),
+		tempEnd:      fs.Float64("temp-end", appCfg.TempEnd, "final softmax sampling temperature"),
+		hiddenDim:    fs.Int("hidden-dim", appCfg.HiddenDim, "hidden units for optional 1-hidden-layer MLP head (0 = linear)"),
+	}
+}
+
+func (tf trainFlags) config(cf commonFlags, seed int64) train.Config {
+	return train.Config{
+		Episodes:           *tf.episodes,
+		MaxSteps:           *cf.maxSteps,
+		MaxStateVisits:     *tf.maxVisits,
+		LearningRate:       *tf.lr,
+		Gamma:              *tf.gamma,
+		Seed:               seed,
+		Neurons:            *cf.neurons,
+		ShapingScale:       *tf.shaping,
+		NormalizeFeatures:  *tf.normFeatures,
+		TopKFeatures:       *tf.topK,
+		NormalizeAdvantage: *tf.normAdv,
+		BatchEpisodes:      *tf.batchEps,
+		EntropyCoef:        *tf.entropyCoef,
+		TempStart:          *tf.tempStart,
+		TempEnd:            *tf.tempEnd,
+	}
+}
+
 func trainCommand(args []string) {
 	cfgPath, appCfg, err := loadCommandConfig(args)
 	if err != nil {
@@ -256,19 +323,7 @@ func trainCommand(args []string) {
 	}
 	fs := flag.NewFlagSet("train", flag.ExitOnError)
 	cf := common(fs, cfgPath, appCfg)
-	episodes := fs.Int("episodes", appCfg.Episodes, "training episodes")
-	lr := fs.Float64("learning-rate", appCfg.LearningRate, "policy learning rate")
-	gamma := fs.Float64("gamma", appCfg.Gamma, "discount factor")
-	maxVisits := fs.Int("max-state-visits", appCfg.MaxStateVisits, "maximum visits to the same state before loop termination")
-	shaping := fs.Float64("shaping-scale", appCfg.ShapingScale, "potential-based box-target distance reward shaping scale (0 disables)")
-	normFeatures := fs.Bool("normalize-features", appCfg.NormalizeFeatures, "standardize features online and mask silent/constant neurons")
-	topK := fs.Int("top-k-features", appCfg.TopKFeatures, "keep only top-K highest-variance neurons when normalizing (0 keeps all varying)")
-	normAdv := fs.Bool("normalize-advantage", appCfg.NormalizeAdvantage, "normalize policy advantages per update batch")
-	batchEps := fs.Int("batch-episodes", appCfg.BatchEpisodes, "number of episodes accumulated per policy update")
-	entropyCoef := fs.Float64("entropy-coef", appCfg.EntropyCoef, "entropy regularization bonus coefficient")
-	tempStart := fs.Float64("temp-start", appCfg.TempStart, "initial softmax sampling temperature")
-	tempEnd := fs.Float64("temp-end", appCfg.TempEnd, "final softmax sampling temperature")
-	hiddenDim := fs.Int("hidden-dim", appCfg.HiddenDim, "hidden units for optional 1-hidden-layer MLP head (0 = linear)")
+	tf := registerTrainFlags(fs, appCfg)
 	resume := fs.String("resume", "", "optional path to an existing checkpoint.json to continue training")
 	fs.Parse(args)
 	levels, e := loadLevels(*cf.levelsDir, *cf.level, *cf.levels)
@@ -289,25 +344,9 @@ func trainCommand(args []string) {
 			fatal(fmt.Errorf("checkpoint dimension %d does not match extractor dimension %d", p.Dimension, f.Dimension()))
 		}
 	} else {
-		p = readout.NewMLP(f.Dimension(), *hiddenDim, *cf.seed)
+		p = readout.NewMLP(f.Dimension(), *tf.hiddenDim, *cf.seed)
 	}
-	cfg := train.Config{
-		Episodes:           *episodes,
-		MaxSteps:           *cf.maxSteps,
-		MaxStateVisits:     *maxVisits,
-		LearningRate:       *lr,
-		Gamma:              *gamma,
-		Seed:               *cf.seed,
-		Neurons:            *cf.neurons,
-		ShapingScale:       *shaping,
-		NormalizeFeatures:  *normFeatures,
-		TopKFeatures:       *topK,
-		NormalizeAdvantage: *normAdv,
-		BatchEpisodes:      *batchEps,
-		EntropyCoef:        *entropyCoef,
-		TempStart:          *tempStart,
-		TempEnd:            *tempEnd,
-	}
+	cfg := tf.config(cf, *cf.seed)
 	metrics, e := (&train.Trainer{Levels: levels, Extractor: f.Extract, Policy: p, Config: cfg}).Run(*cf.out)
 	if e != nil {
 		fatal(e)
