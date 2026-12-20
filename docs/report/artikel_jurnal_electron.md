@@ -1,6 +1,6 @@
-# Enkoder Konektom Drosophila Beku untuk Agen Pembelajaran Penguatan Permainan Sokoban
+# Agen Pembelajaran Penguatan Permainan Sokoban Berbasis Konektom *Drosophila* Menggunakan Metode REINFORCE
 
-## Frozen Drosophila Connectome Encoder for Sokoban Reinforcement Learning Agents
+## Sokoban Reinforcement Learning Agent Based on *Drosophila* Connectome Using REINFORCE Method
 
 **[Nama Penulis Pertama]¹\*, [Nama Penulis Kedua]², [Nama Penulis Ketiga]³**
 
