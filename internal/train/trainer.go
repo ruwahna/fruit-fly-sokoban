@@ -1,6 +1,7 @@
 package train
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -51,12 +52,35 @@ type Metric struct {
 	DurationMS int64   `json:"duration_ms"`
 }
 
+// TraceStep describes one decision of an episode (used by the web UI to explain
+// how REINFORCE assigns credit).
+type TraceStep struct {
+	Step      int       `json:"step"`
+	Action    string    `json:"action"`
+	Reward    float64   `json:"reward"`
+	Return    float64   `json:"return"`
+	Value     float64   `json:"value"`
+	Advantage float64   `json:"advantage"`
+	Probs     []float64 `json:"probs"`
+	Legal     []string  `json:"legal"`
+}
+
 type Trainer struct {
 	Board     sokoban.Board
 	Levels    []Level
 	Extractor func(sokoban.Board, sokoban.State) ([]float64, error)
 	Policy    *readout.Policy
 	Config    Config
+
+	// Context, when set, lets the caller stop training between episodes (for
+	// example the web UI "Hentikan" button). Pending transitions are still
+	// applied before Fit returns.
+	Context context.Context
+	// OnEpisode, when set, is called after every episode with its metric and a
+	// step-by-step trace.
+	OnEpisode func(Metric, []TraceStep)
+	// Stopped reports whether the last Fit ended early because Context was done.
+	Stopped bool
 }
 
 func Legal(b sokoban.Board, s sokoban.State) []game.Action {
@@ -79,7 +103,21 @@ func (t *Trainer) resolvedLevels() ([]Level, error) {
 	return nil, fmt.Errorf("at least one level is required")
 }
 
+// Run trains the policy and writes training.csv / training.json into output.
 func (t *Trainer) Run(output string) ([]Metric, error) {
+	metrics, err := t.Fit()
+	if err != nil {
+		return nil, err
+	}
+	if err := WriteMetrics(output, metrics); err != nil {
+		return nil, err
+	}
+	return metrics, nil
+}
+
+// Fit trains the policy in memory without writing any files.
+func (t *Trainer) Fit() ([]Metric, error) {
+	t.Stopped = false
 	if t.Config.Episodes <= 0 {
 		return nil, fmt.Errorf("episodes must be positive")
 	}
@@ -120,6 +158,10 @@ func (t *Trainer) Run(output string) ([]Metric, error) {
 	batchEpCount := 0
 
 	for ep := 1; ep <= t.Config.Episodes; ep++ {
+		if t.Context != nil && t.Context.Err() != nil {
+			t.Stopped = true
+			break
+		}
 		start := time.Now()
 		temp := t.episodeTemp(ep)
 		lvl := levels[(ep-1)%len(levels)]
@@ -127,6 +169,7 @@ func (t *Trainer) Run(output string) ([]Metric, error) {
 		state := board.Start()
 		visits := map[string]int{board.Key(state): 1}
 		transitions := []readout.Transition{}
+		var legals [][]game.Action
 		stepRewards := []float64{}
 		reward := 0.0
 		steps := 0
@@ -165,6 +208,9 @@ func (t *Trainer) Run(output string) ([]Metric, error) {
 				Value:    t.Policy.ValuePrepared(nx),
 				Temp:     temp,
 			})
+			if t.OnEpisode != nil {
+				legals = append(legals, legal)
+			}
 			next, moved, e := board.Step(state, a)
 			if e != nil {
 				return nil, e
@@ -222,7 +268,7 @@ func (t *Trainer) Run(output string) ([]Metric, error) {
 			batch = batch[:0]
 			batchEpCount = 0
 		}
-		metrics = append(metrics, Metric{
+		m := Metric{
 			Episode:    ep,
 			Level:      lvl.Name,
 			Reward:     reward,
@@ -232,14 +278,44 @@ func (t *Trainer) Run(output string) ([]Metric, error) {
 			Loop:       loop,
 			Timeout:    timeout,
 			DurationMS: time.Since(start).Milliseconds(),
-		})
+		}
+		metrics = append(metrics, m)
+		if t.OnEpisode != nil {
+			trace := make([]TraceStep, len(transitions))
+			for i, tr := range transitions {
+				names := make([]string, len(legals[i]))
+				for j, la := range legals[i] {
+					names[j] = la.String()
+				}
+				trace[i] = TraceStep{
+					Step:      i + 1,
+					Action:    tr.Action.String(),
+					Reward:    stepRewards[i],
+					Return:    tr.Return,
+					Value:     tr.Value,
+					Advantage: tr.Return - tr.Value,
+					Probs:     tr.Probs,
+					Legal:     names,
+				}
+			}
+			t.OnEpisode(m, trace)
+		}
 	}
+	// Apply transitions of a batch that was cut short by Stop.
+	if len(batch) > 0 {
+		t.Policy.UpdateWithOptions(batch, t.Config.LearningRate, updateOpts)
+	}
+	return metrics, nil
+}
+
+// WriteMetrics writes training.csv and training.json into dir.
+func WriteMetrics(output string, metrics []Metric) error {
 	if err := os.MkdirAll(output, 0755); err != nil {
-		return nil, err
+		return err
 	}
 	f, e := os.Create(filepath.Join(output, "training.csv"))
 	if e != nil {
-		return nil, e
+		return e
 	}
 	defer f.Close()
 	w := csv.NewWriter(f)
@@ -249,16 +325,13 @@ func (t *Trainer) Run(output string) ([]Metric, error) {
 	}
 	w.Flush()
 	if e = w.Error(); e != nil {
-		return nil, e
+		return e
 	}
 	b, e := json.MarshalIndent(metrics, "", "  ")
 	if e != nil {
-		return nil, e
+		return e
 	}
-	if e = os.WriteFile(filepath.Join(output, "training.json"), b, 0644); e != nil {
-		return nil, e
-	}
-	return metrics, nil
+	return os.WriteFile(filepath.Join(output, "training.json"), b, 0644)
 }
 
 func (t *Trainer) warmupNormalizer(levels []Level, seen map[string]bool) error {

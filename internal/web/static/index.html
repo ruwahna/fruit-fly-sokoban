@@ -244,7 +244,7 @@
         <div class="card-header">
           <div>
             <h2>Lab Training Interaktif (REINFORCE Langsung)</h2>
-            <p class="muted">Latih policy linear langsung dari browser dan lihat bagaimana reward, langkah, dan tingkat keberhasilan berubah setiap episode.</p>
+            <p class="muted">Latih policy langsung dari browser dengan <code>train.Trainer</code> yang sama seperti <code>fly train</code>; nilai awal form diambil dari <code>configs/default.json</code>. Lihat bagaimana reward, langkah, dan tingkat keberhasilan berubah setiap episode.</p>
           </div>
           <div class="btn-row">
             <button id="train-start" class="btn btn-primary">Mulai Training</button>
@@ -293,11 +293,37 @@
             <label for="train-seed">Seed</label>
             <input id="train-seed" class="input" type="number" min="1" value="1" />
           </div>
+          <div class="field">
+            <label for="train-batch" title="Jumlah episode yang dikumpulkan sebelum satu kali update policy">Batch Episode</label>
+            <input id="train-batch" class="input" type="number" min="1" max="100" value="9" />
+          </div>
+          <div class="field">
+            <label for="train-entropy">Entropy Coef</label>
+            <input id="train-entropy" class="input" type="number" step="0.005" min="0" max="1" value="0.01" />
+          </div>
+          <div class="field">
+            <label for="train-temp-start" title="Temperatur softmax awal (eksplorasi)">Temp Awal</label>
+            <input id="train-temp-start" class="input" type="number" step="0.1" min="0" value="2" />
+          </div>
+          <div class="field">
+            <label for="train-temp-end" title="Temperatur softmax akhir">Temp Akhir</label>
+            <input id="train-temp-end" class="input" type="number" step="0.1" min="0" value="0.5" />
+          </div>
+          <div class="field">
+            <label for="train-maxvisits" title="Episode dihentikan sebagai loop setelah satu state dikunjungi sebanyak ini (sama untuk training dan evaluasi)">Maks Kunjungan State</label>
+            <input id="train-maxvisits" class="input" type="number" min="2" max="1000" value="50" />
+          </div>
           <div class="field checkbox-field">
             <label title="Melanjutkan bobot dari checkpoint level ini (tidak mulai dari nol)"><input id="train-resume" type="checkbox" /> Lanjutkan dari checkpoint</label>
           </div>
           <div class="field checkbox-field">
-            <label title="Memberi bonus +20 saat box masuk target, +2 tiap mendekati target, dan penalti -1.5 jika mengulang posisi yang sama"><input id="train-shaping" type="checkbox" checked /> Aktifkan Reward Shaping</label>
+            <label title="Potential-based shaping: selisih jarak box ke target (γΦ(s')−Φ(s), skala dari config). Sama dengan `fly train`."><input id="train-shaping" type="checkbox" checked /> Aktifkan Reward Shaping</label>
+          </div>
+          <div class="field checkbox-field">
+            <label title="Standardisasi fitur secara online dan mask neuron yang diam"><input id="train-normalize" type="checkbox" checked /> Normalisasi Fitur</label>
+          </div>
+          <div class="field checkbox-field">
+            <label title="Normalisasi advantage per batch"><input id="train-normadv" type="checkbox" checked /> Normalisasi Advantage</label>
           </div>
           <div class="field checkbox-field">
             <label><input id="train-save" type="checkbox" checked /> Simpan ke <code>results/checkpoint.json</code></label>
@@ -331,16 +357,14 @@
           <div class="chart-card">
             <div class="chart-title">
               <span>Reward per Episode</span>
-              <span class="small muted"><i class="dot-amber"></i> Episode &nbsp; <i class="dot-emerald"></i> Moving Avg (10)</span>
             </div>
-            <svg id="chart-reward" class="chart-svg" viewBox="0 0 500 180"></svg>
+            <svg id="chart-reward" class="chart-svg" viewBox="0 0 520 270"></svg>
           </div>
           <div class="chart-card">
             <div class="chart-title">
               <span>Langkah per Episode &amp; Hasil</span>
-              <span class="small muted"><i class="dot-emerald"></i> Menang &nbsp; <i class="dot-red"></i> Deadlock &nbsp; <i class="dot-sky"></i> Timeout</span>
             </div>
-            <svg id="chart-steps" class="chart-svg" viewBox="0 0 500 180"></svg>
+            <svg id="chart-steps" class="chart-svg" viewBox="0 0 520 270"></svg>
           </div>
         </div>
 
@@ -489,26 +513,31 @@
         <div class="eval-indicators">
           <div class="eval-card">
             <span class="stat-label">1. Tingkat Keberhasilan</span>
+            <span class="eval-desc">Persentase level yang berhasil diselesaikan</span>
             <strong id="ev-success" class="eval-big">—</strong>
             <small id="ev-success-sub" class="muted">Belum dievaluasi</small>
           </div>
           <div class="eval-card">
             <span class="stat-label">2. Efisiensi Langkah</span>
+            <span class="eval-desc">Rata-rata jumlah langkah sampai tujuan tercapai</span>
             <strong id="ev-steps" class="eval-big">—</strong>
             <small id="ev-steps-sub" class="muted">Rata-rata langkah level menang</small>
           </div>
           <div class="eval-card">
             <span class="stat-label">3. Konvergensi</span>
+            <span class="eval-desc">Jumlah episode yang dibutuhkan hingga performa stabil</span>
             <strong id="ev-conv" class="eval-big">—</strong>
             <small id="ev-conv-sub" class="muted">Episode menuju stabil</small>
           </div>
           <div class="eval-card">
             <span class="stat-label">4. Efektivitas Pelatihan</span>
+            <span class="eval-desc">Perubahan tingkat keberhasilan selama training</span>
             <strong id="ev-eff" class="eval-big">—</strong>
             <small id="ev-eff-sub" class="muted">Perubahan awal vs akhir training</small>
           </div>
           <div class="eval-card">
             <span class="stat-label">5. Generalisasi (Unseen)</span>
+            <span class="eval-desc">Keberhasilan pada level yang belum pernah digunakan selama training</span>
             <strong id="ev-gen" class="eval-big">—</strong>
             <small id="ev-gen-sub" class="muted">Performa level di luar training</small>
           </div>
@@ -544,6 +573,7 @@
     </section>
   </main>
 
+  <script src="charts.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -209,6 +209,49 @@
   }
 
   // ==================== API & STATUS ====================
+  let defaultsApplied = false;
+
+  // Fill the training/eval forms with the same values `fly train` reads from
+  // configs/default.json, so a browser run matches a terminal run by default.
+  function applyDefaults(d) {
+    const setVal = (id, v) => { const el = $(id); if (el && v !== undefined && v !== null) el.value = String(v); };
+    const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+    const setNeurons = (id, v) => {
+      const el = $(id);
+      if (!el || !v) return;
+      if (![...el.options].some((o) => o.value === String(v))) {
+        const opt = document.createElement("option");
+        opt.value = String(v);
+        opt.textContent = String(v);
+        el.appendChild(opt);
+      }
+      el.value = String(v);
+    };
+    const connectomeReady = serverStatus && serverStatus.connectome_available;
+    const mode = d.network_mode === "connectome" && !connectomeReady ? "lightweight" : d.network_mode;
+    for (const id of ["train-network", "eval-network", "model-network"]) setVal(id, mode);
+    setNeurons("train-neurons", d.neurons);
+    setNeurons("eval-neurons", d.neurons);
+    setNeurons("model-neurons", d.neurons);
+    for (const id of ["train", "model"]) {
+      const el = $(`${id}-neurons`);
+      if (el) el.disabled = mode !== "lightweight";
+    }
+    setVal("train-episodes", d.episodes);
+    setVal("train-maxsteps", d.max_steps);
+    setVal("train-lr", d.learning_rate);
+    setVal("train-gamma", d.gamma);
+    setVal("train-seed", d.seed);
+    setVal("train-batch", d.batch_episodes);
+    setVal("train-entropy", d.entropy_coef);
+    setVal("train-temp-start", d.temp_start);
+    setVal("train-temp-end", d.temp_end);
+    setVal("train-maxvisits", d.max_state_visits);
+    setChk("train-shaping", d.shaping_scale > 0);
+    setChk("train-normalize", d.normalize_features);
+    setChk("train-normadv", d.normalize_advantage);
+    setVal("eval-maxsteps", d.max_steps);
+  }
   async function fetchStatus() {
     const res = await fetch("/api/status");
     serverStatus = await res.json();
@@ -222,6 +265,10 @@
       pPolicy.className = "pill pill-warn";
     }
     $("model-source-info").textContent = serverStatus.policy_source;
+    if (!defaultsApplied && serverStatus.defaults) {
+      applyDefaults(serverStatus.defaults);
+      defaultsApplied = true;
+    }
     const netSel = $("model-network");
     const trNetSel = $("train-network");
     const connOptModel = netSel.querySelector('option[value="connectome"]');
@@ -716,64 +763,11 @@
   });
 
   function drawRewardChart(metrics) {
-    const svg = $("chart-reward");
-    const W = 500, H = 180, pad = { l: 42, r: 12, t: 12, b: 24 };
-    if (!metrics.length) {
-      svg.innerHTML = `<text x="250" y="95" text-anchor="middle" fill="#64748b" font-size="13">Belum ada data training</text>`;
-      return;
-    }
-    const vals = metrics.map((m) => m.reward);
-    const minY = Math.min(...vals, -20);
-    const maxY = Math.max(...vals, 20);
-    const spanY = maxY - minY || 1;
-    const xPos = (i) => pad.l + (metrics.length === 1 ? 0 : (i / (metrics.length - 1)) * (W - pad.l - pad.r));
-    const yPos = (v) => H - pad.b - ((v - minY) / spanY) * (H - pad.t - pad.b);
-
-    const rawPts = metrics.map((m, i) => `${xPos(i).toFixed(1)},${yPos(m.reward).toFixed(1)}`).join(" ");
-    const avgPts = metrics.map((_, i) => {
-      const start = Math.max(0, i - 9);
-      const slice = metrics.slice(start, i + 1);
-      const avg = slice.reduce((a, b) => a + b.reward, 0) / slice.length;
-      return `${xPos(i).toFixed(1)},${yPos(avg).toFixed(1)}`;
-    }).join(" ");
-
-    const zeroY = yPos(0);
-    svg.innerHTML = `
-      <line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${H - pad.b}" stroke="#334155" />
-      <line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}" stroke="#334155" />
-      ${zeroY >= pad.t && zeroY <= H - pad.b ? `<line x1="${pad.l}" y1="${zeroY}" x2="${W - pad.r}" y2="${zeroY}" stroke="#475569" stroke-dasharray="4 4"/>` : ""}
-      <text x="${pad.l - 6}" y="${pad.t + 8}" text-anchor="end" fill="#94a3b8" font-size="10">${maxY.toFixed(0)}</text>
-      <text x="${pad.l - 6}" y="${H - pad.b}" text-anchor="end" fill="#94a3b8" font-size="10">${minY.toFixed(0)}</text>
-      <text x="${W - pad.r}" y="${H - 6}" text-anchor="end" fill="#94a3b8" font-size="10">Ep ${metrics.length}</text>
-      <polyline fill="none" stroke="#f59e0b" stroke-opacity="0.55" stroke-width="1.5" points="${rawPts}" />
-      <polyline fill="none" stroke="#10b981" stroke-width="2.4" points="${avgPts}" />
-    `;
+    FlyCharts.reward($("chart-reward"), metrics);
   }
 
   function drawStepsChart(metrics) {
-    const svg = $("chart-steps");
-    const W = 500, H = 180, pad = { l: 42, r: 12, t: 12, b: 24 };
-    if (!metrics.length) {
-      svg.innerHTML = `<text x="250" y="95" text-anchor="middle" fill="#64748b" font-size="13">Belum ada data training</text>`;
-      return;
-    }
-    const maxS = Math.max(...metrics.map((m) => m.steps), 10);
-    const xPos = (i) => pad.l + (metrics.length === 1 ? 0 : (i / (metrics.length - 1)) * (W - pad.l - pad.r));
-    const yPos = (v) => H - pad.b - (v / maxS) * (H - pad.t - pad.b);
-
-    const dots = metrics.map((m, i) => {
-      const col = m.success ? "#10b981" : m.deadlock ? "#f43f5e" : "#38bdf8";
-      return `<circle cx="${xPos(i).toFixed(1)}" cy="${yPos(m.steps).toFixed(1)}" r="2.6" fill="${col}" opacity="0.85"/>`;
-    }).join("");
-
-    svg.innerHTML = `
-      <line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${H - pad.b}" stroke="#334155" />
-      <line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}" stroke="#334155" />
-      <text x="${pad.l - 6}" y="${pad.t + 8}" text-anchor="end" fill="#94a3b8" font-size="10">${maxS}</text>
-      <text x="${pad.l - 6}" y="${H - pad.b}" text-anchor="end" fill="#94a3b8" font-size="10">0</text>
-      <text x="${W - pad.r}" y="${H - 6}" text-anchor="end" fill="#94a3b8" font-size="10">Ep ${metrics.length}</text>
-      ${dots}
-    `;
+    FlyCharts.steps($("chart-steps"), metrics);
   }
 
   function renderTrace(trace) {
@@ -822,12 +816,17 @@
     trainMetrics = [];
     const level = $("train-level").value;
     const mode = $("train-network").value;
-    const neurons = Number($("train-neurons").value) || 256;
-    const episodes = Number($("train-episodes").value) || 800;
-    const maxSteps = Number($("train-maxsteps").value) || 50;
-    const lr = Number($("train-lr").value) || 0.08;
-    const gamma = Number($("train-gamma").value) || 0.99;
-    const seed = Number($("train-seed").value) || 1;
+    const d = (serverStatus && serverStatus.defaults) || {};
+    const num = (id, fallback) => {
+      const v = Number($(id).value);
+      return Number.isFinite(v) && $(id).value !== "" ? v : fallback;
+    };
+    const neurons = num("train-neurons", d.neurons || 64);
+    const episodes = num("train-episodes", d.episodes || 500);
+    const maxSteps = num("train-maxsteps", d.max_steps || 200);
+    const lr = num("train-lr", d.learning_rate || 0.01);
+    const gamma = num("train-gamma", d.gamma || 0.99);
+    const seed = num("train-seed", d.seed || 1);
     const save = $("train-save").checked ? "true" : "false";
     const shaping = $("train-shaping").checked ? "true" : "false";
     const resume = $("train-resume").checked ? "true" : "false";
@@ -842,6 +841,13 @@
 
     const qs = new URLSearchParams({
       level, network_mode: mode, neurons, episodes, max_steps: maxSteps, lr, gamma, seed, save, shaping, resume,
+      batch_episodes: num("train-batch", d.batch_episodes || 1),
+      entropy_coef: num("train-entropy", d.entropy_coef || 0),
+      temp_start: num("train-temp-start", d.temp_start || 0),
+      temp_end: num("train-temp-end", d.temp_end || 0),
+      max_state_visits: num("train-maxvisits", d.max_state_visits || 50),
+      normalize_features: $("train-normalize").checked ? "true" : "false",
+      normalize_advantage: $("train-normadv").checked ? "true" : "false",
     });
     trainES = new EventSource(`/api/train/stream?${qs.toString()}`);
 
@@ -868,12 +874,12 @@
       drawStepsChart(trainMetrics);
       renderTrace(data.trace || []);
       const savedText = data.saved_path ? ` Disimpan ke ${data.saved_path}.` : "";
-      const bestText = data.best_episode
-        ? ` Best greedy snapshot: ep ${data.best_episode} (menang ${data.best_wins}/${data.best_total}, ${data.best_steps} langkah).`
+      const bestText = data.episodes
+        ? ` Uji greedy (aturan sama dengan evaluator): menang ${data.final_wins}/${data.final_total} level${data.final_wins > 0 ? `, rata-rata ${Number(data.final_avg_steps).toFixed(1)} langkah` : ""}.`
         : "";
       const resText = data.resumed ? " [Dilanjutkan dari checkpoint]" : "";
-      $("train-done-banner").textContent = `Training selesai${resText} (${data.episodes} episode dalam ${data.elapsed_ms} ms).${bestText}${savedText} Model terbaik langsung aktif di tab "Model Bermain".`;
-      $("train-done-banner").className = data.best_wins > 0 ? "banner banner-win" : "banner banner-info";
+      $("train-done-banner").textContent = `Training selesai${resText} (${data.episodes} episode dalam ${data.elapsed_ms} ms).${bestText}${savedText} Model langsung aktif di tab "Model Bermain"; jalankan tab "Evaluasi" untuk 5 indikator.`;
+      $("train-done-banner").className = data.final_wins > 0 ? "banner banner-win" : "banner banner-info";
       fetchStatus();
       refreshSavedCheckpointBadges();
       if ($("model-network").value === mode && mode === "lightweight") {
@@ -918,7 +924,7 @@
         network_mode: $("eval-network").value,
         neurons: parseInt($("eval-neurons").value, 10) || 256,
         levels: $("eval-levels").value.trim() || "all",
-        max_steps: parseInt($("eval-maxsteps").value, 10) || 100,
+        max_steps: parseInt($("eval-maxsteps").value, 10) || ((serverStatus && serverStatus.defaults && serverStatus.defaults.max_steps) || 200),
         random_episodes: parseInt($("eval-random").value, 10) || 0,
         save_report: $("eval-save").checked,
       };
@@ -944,20 +950,22 @@
 
       const cv = data.convergence || {};
       $("ev-conv").textContent = cv.available ? (cv.converged ? `Ep ${cv.episodes_to_converge}` : "Belum") : "N/A";
-      $("ev-conv-sub").textContent = cv.status || "Data training tidak tersedia";
+      $("ev-conv-sub").textContent = cv.available
+        ? `${cv.status} · ${cv.total_episodes} episode, window ${cv.window_size}, ±${cv.tolerance_pct}%`
+        : "N/A — latih model dulu (tab Cara ML Belajar) agar riwayat episode tersedia";
 
       const ef = data.training_effectiveness || {};
       const sign = (ef.delta_success_pct ?? 0) >= 0 ? "+" : "";
       $("ev-eff").textContent = ef.available ? `${sign}${(ef.delta_success_pct ?? 0).toFixed(1)}%` : "N/A";
       $("ev-eff-sub").textContent = ef.available
-        ? `Awal ${ef.initial_success_pct.toFixed(1)}% → Akhir ${ef.final_success_pct.toFixed(1)}% (ΔReward ${ef.delta_avg_reward >= 0 ? "+" : ""}${ef.delta_avg_reward.toFixed(1)})`
+        ? `Awal ${ef.initial_success_pct.toFixed(1)}% → Akhir ${ef.final_success_pct.toFixed(1)}% (ΔReward ${ef.delta_avg_reward >= 0 ? "+" : ""}${ef.delta_avg_reward.toFixed(1)}) · Fase: ${(ef.phase_success_rates_pct || []).map((v) => v.toFixed(0) + "%").join(" → ")}`
         : "Jalankan training untuk mengukur efektivitas";
 
       const gn = data.generalization || {};
       $("ev-gen").textContent = gn.available ? `${(gn.unseen_success_rate_pct ?? 0).toFixed(1)}%` : "N/A";
       $("ev-gen-sub").textContent = gn.available
         ? `Unseen ${gn.unseen_solved}/${gn.unseen_total} · Seen ${gn.seen_solved}/${gn.seen_total} · Gap ${gn.generalization_gap_pct.toFixed(1)}%`
-        : (gn.note || "Semua level ada di training");
+        : `N/A — ${gn.note || "Semua level ada di training"}`;
 
       $("eval-meta").textContent = `Mode: ${data.mode || payload.network_mode} · Sumber: ${data.checkpoint || "-"} · Avg Reward: ${(data.avg_reward ?? 0).toFixed(1)} · Total Inferensi: ${data.total_inference_ms ?? 0} ms`;
 

@@ -348,7 +348,9 @@ func evalCommand(args []string) {
 	convWindow := fs.Int("convergence-window", 0, "rolling window size for convergence detection (0=auto)")
 	convTolerance := fs.Float64("convergence-tolerance", 5.0, "stability tolerance in percentage points for convergence")
 	saveReport := fs.Bool("save-report", true, "save full 5-indicator evaluation report to <output-dir>/evaluation.json")
+	maxVisits := fs.Int("max-state-visits", appCfg.MaxStateVisits, "maximum visits to the same state before loop termination (use the training value)")
 	fs.Parse(args)
+	appCfg.MaxStateVisits = *maxVisits
 	levels, e := loadLevels(*cf.levelsDir, *cf.level, *cf.levels)
 	if e != nil {
 		fatal(e)
@@ -365,7 +367,7 @@ func evalCommand(args []string) {
 		}
 		out := make([]randomEntry, 0, len(levels))
 		for i, lvl := range levels {
-			rb, err := eval.RunRandom(lvl.Board, *cf.maxSteps, *cf.seed+int64(i), ep)
+			rb, err := eval.RunRandomWithVisits(lvl.Board, *cf.maxSteps, *cf.seed+int64(i), ep, appCfg.MaxStateVisits)
 			if err != nil {
 				fatal(err)
 			}
@@ -418,6 +420,7 @@ func evalCommand(args []string) {
 		ConvergenceTolerance: *convTolerance,
 		RandomEpisodes:       *randomEpisodes,
 		Seed:                 *cf.seed,
+		MaxStateVisits:       appCfg.MaxStateVisits,
 	})
 	if e != nil {
 		fatal(e)
@@ -427,6 +430,8 @@ func evalCommand(args []string) {
 			fatal(err)
 		}
 	}
+	// Human-readable 5-indicator summary goes to stderr so stdout stays pure JSON.
+	fmt.Fprint(os.Stderr, eval.FormatSummary(report))
 	v, _ := json.MarshalIndent(report, "", "  ")
 	fmt.Println(string(v))
 }
@@ -651,7 +656,14 @@ func webCommand(args []string) {
 	ticks := fs.Int("connectome-ticks", appCfg.ConnectomeTicks, "simulation ticks for connectome mode")
 	fs.Parse(args)
 
+	// The web UI trains and evaluates with the same configuration as the CLI.
+	appCfg.GraphDir = *graphDir
+	appCfg.OutputDir = *out
+	appCfg.Neurons = *neurons
+	appCfg.Seed = *seed
+	appCfg.ConnectomeTicks = *ticks
 	srv := web.NewServer(web.Config{
+		Defaults:        appCfg,
 		Addr:            *addr,
 		GraphDir:        *graphDir,
 		OutputDir:       *out,

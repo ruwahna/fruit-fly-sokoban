@@ -1,8 +1,12 @@
 package eval
 
 import (
+	"strings"
 	"testing"
 
+	"sokoban-fruit-fly/internal/features"
+	"sokoban-fruit-fly/internal/games/sokoban"
+	"sokoban-fruit-fly/internal/readout"
 	"sokoban-fruit-fly/internal/train"
 )
 
@@ -103,5 +107,55 @@ func TestConvergenceZeroSuccessNotConverged(t *testing.T) {
 	}
 	if rep.Generalization.Available {
 		t.Fatalf("all-seen run should mark generalization unavailable: %+v", rep.Generalization)
+	}
+}
+
+// A zero policy always picks the first legal action (UP, then DOWN) and bounces
+// between two states forever. Eval must cut it as a loop with the same
+// visit-count rule as the trainer instead of at the first revisit.
+func TestRunUsesTrainerLoopRule(t *testing.T) {
+	b, err := sokoban.Parse("#######\n#     #\n# @$. #\n#     #\n#######")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext := features.New(1, 16)
+	pol := readout.New(ext.Dimension())
+
+	strict, err := RunWithVisits(b, pol, ext, 200, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strict.Loop || strict.Steps != 2 {
+		t.Fatalf("maxVisits=2: want loop at step 2, got %+v", strict)
+	}
+	relaxed, err := RunWithVisits(b, pol, ext, 200, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !relaxed.Loop || relaxed.Steps != 98 {
+		t.Fatalf("maxVisits=50: want loop at step 98 (50th visit of the start state), got %+v", relaxed)
+	}
+	short, err := RunWithVisits(b, pol, ext, 60, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if short.Loop || !short.Timeout {
+		t.Fatalf("with max steps 60 < loop limit the episode must time out, got %+v", short)
+	}
+}
+
+func TestFormatSummaryExplainsUnavailableIndicators(t *testing.T) {
+	rep := Summarize([]Result{{Level: "level01", Success: true, Steps: 1, Reward: 99}}, SuiteOptions{})
+	text := FormatSummary(rep)
+	for _, want := range []string{
+		"Tingkat keberhasilan", "100.00% (1/1 level)",
+		"Efisiensi langkah", "1.00 langkah",
+		"Konvergensi", "N/A",
+		"Efektivitas pelatihan",
+		"Generalisasi",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("summary missing %q:\n%s", want, text)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"sokoban-fruit-fly/internal/features"
@@ -115,11 +116,26 @@ type SuiteOptions struct {
 	ConvergenceTolerance float64 // percentage points (default 5.0)
 	RandomEpisodes       int
 	Seed                 int64
+	// MaxStateVisits is the number of visits to one state after which an
+	// episode is cut as a loop. It must match the training value so eval and
+	// training use the same termination rule (0 = train.DefaultMaxStateVisits).
+	MaxStateVisits int
 }
 
+// Run evaluates the greedy policy using the default loop limit.
 func Run(board sokoban.Board, p *readout.Policy, f *features.Extractor, max int) (Result, error) {
+	return RunWithVisits(board, p, f, max, train.DefaultMaxStateVisits)
+}
+
+// RunWithVisits evaluates the greedy policy with the same step reward and loop
+// rule as train.Trainer: a revisited state costs -2 instead of -1, and the
+// episode ends as a loop (-10) once a state was visited maxVisits times.
+func RunWithVisits(board sokoban.Board, p *readout.Policy, f *features.Extractor, max, maxVisits int) (Result, error) {
+	if maxVisits <= 0 {
+		maxVisits = train.DefaultMaxStateVisits
+	}
 	s := board.Start()
-	visited := map[string]bool{board.Key(s): true}
+	visits := map[string]int{board.Key(s): 1}
 	reward := 0.0
 	start := time.Now()
 	for step := 0; step < max; step++ {
@@ -152,7 +168,8 @@ func Run(board sokoban.Board, p *readout.Policy, f *features.Extractor, max int)
 			return Result{}, e
 		}
 		nextKey := board.Key(next)
-		if !moved || visited[nextKey] {
+		visits[nextKey]++
+		if !moved || visits[nextKey] > 1 {
 			reward -= 2
 		} else {
 			reward--
@@ -175,7 +192,7 @@ func Run(board sokoban.Board, p *readout.Policy, f *features.Extractor, max int)
 				InferenceMS: time.Since(start).Milliseconds(),
 			}, nil
 		}
-		if !moved || visited[nextKey] {
+		if !moved || visits[nextKey] >= maxVisits {
 			return Result{
 				Success:     false,
 				Loop:        true,
@@ -184,7 +201,6 @@ func Run(board sokoban.Board, p *readout.Policy, f *features.Extractor, max int)
 				InferenceMS: time.Since(start).Milliseconds(),
 			}, nil
 		}
-		visited[nextKey] = true
 	}
 	return Result{
 		Success:     false,
@@ -198,6 +214,14 @@ func Run(board sokoban.Board, p *readout.Policy, f *features.Extractor, max int)
 // RunRandom evaluates a uniform random legal-action policy over episodes to
 // provide an empirical chance baseline for a level.
 func RunRandom(board sokoban.Board, maxSteps int, seed int64, episodes int) (RandomResult, error) {
+	return RunRandomWithVisits(board, maxSteps, seed, episodes, train.DefaultMaxStateVisits)
+}
+
+// RunRandomWithVisits is RunRandom with an explicit loop limit.
+func RunRandomWithVisits(board sokoban.Board, maxSteps int, seed int64, episodes, maxVisits int) (RandomResult, error) {
+	if maxVisits <= 0 {
+		maxVisits = train.DefaultMaxStateVisits
+	}
 	if episodes <= 0 {
 		return RandomResult{}, nil
 	}
@@ -239,7 +263,7 @@ func RunRandom(board sokoban.Board, maxSteps int, seed int64, episodes int) (Ran
 				reward -= 10
 				break
 			}
-			if !moved || visits[nextKey] >= train.DefaultMaxStateVisits {
+			if !moved || visits[nextKey] >= maxVisits {
 				reward -= 10
 				break
 			}
@@ -262,13 +286,13 @@ func RunSuite(levels []train.Level, p *readout.Policy, f *features.Extractor, op
 	}
 	results := make([]Result, 0, len(levels))
 	for i, lvl := range levels {
-		r, err := Run(lvl.Board, p, f, opts.MaxSteps)
+		r, err := RunWithVisits(lvl.Board, p, f, opts.MaxSteps, opts.MaxStateVisits)
 		if err != nil {
 			return Report{}, err
 		}
 		r.Level = lvl.Name
 		if opts.RandomEpisodes > 0 {
-			rb, err := RunRandom(lvl.Board, opts.MaxSteps, opts.Seed+int64(i), opts.RandomEpisodes)
+			rb, err := RunRandomWithVisits(lvl.Board, opts.MaxSteps, opts.Seed+int64(i), opts.RandomEpisodes, opts.MaxStateVisits)
 			if err != nil {
 				return Report{}, err
 			}
@@ -607,4 +631,58 @@ func SaveReport(path string, report Report) error {
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// FormatSummary renders the five evaluation indicators as readable text. An
+// indicator that cannot be computed says why instead of being omitted.
+func FormatSummary(r Report) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== Evaluasi Model (5 Indikator) ===\n")
+	if r.Mode != "" {
+		fmt.Fprintf(&b, "Mode: %s | Checkpoint: %s | Avg reward: %.2f\n", r.Mode, r.Checkpoint, r.AvgReward)
+	}
+
+	sr := r.SuccessRate
+	fmt.Fprintf(&b, "1. Tingkat keberhasilan (persentase level yang berhasil diselesaikan)\n   %.2f%% (%d/%d level)\n",
+		sr.RatePct, sr.SolvedLevels, sr.TotalLevels)
+
+	se := r.StepEfficiency
+	fmt.Fprintf(&b, "2. Efisiensi langkah (rata-rata langkah sampai tujuan tercapai)\n")
+	if se.SolvedLevels > 0 {
+		fmt.Fprintf(&b, "   %.2f langkah (min %d, max %d; rata-rata semua level %.2f)\n",
+			se.AvgStepsSolved, se.MinStepsSolved, se.MaxStepsSolved, se.AvgStepsAll)
+	} else {
+		fmt.Fprintf(&b, "   tidak ada level yang selesai (rata-rata semua level %.2f langkah)\n", se.AvgStepsAll)
+	}
+
+	cv := r.Convergence
+	fmt.Fprintf(&b, "3. Konvergensi (episode yang dibutuhkan hingga performa stabil)\n")
+	switch {
+	case !cv.Available:
+		fmt.Fprintf(&b, "   N/A - %s\n", cv.Status)
+	case cv.Converged:
+		fmt.Fprintf(&b, "   episode %d dari %d (%s)\n", cv.EpisodesToConverge, cv.TotalEpisodes, cv.Status)
+	default:
+		fmt.Fprintf(&b, "   belum konvergen dalam %d episode (%s)\n", cv.TotalEpisodes, cv.Status)
+	}
+
+	te := r.TrainingEffectiveness
+	fmt.Fprintf(&b, "4. Efektivitas pelatihan (perubahan tingkat keberhasilan selama training)\n")
+	if te.Available {
+		fmt.Fprintf(&b, "   %+.2f poin (awal %.2f%% -> akhir %.2f%%; delta reward %+.2f; fase %v)\n",
+			te.DeltaSuccessPct, te.InitialSuccessPct, te.FinalSuccessPct, te.DeltaAvgReward, te.PhaseSuccessRatesPct)
+	} else {
+		fmt.Fprintf(&b, "   N/A - data training (training.json) tidak tersedia\n")
+	}
+
+	g := r.Generalization
+	fmt.Fprintf(&b, "5. Generalisasi (keberhasilan pada level yang belum pernah digunakan saat training)\n")
+	if g.Available {
+		fmt.Fprintf(&b, "   unseen %.2f%% (%d/%d) vs seen %.2f%% (%d/%d); gap %.2f poin\n",
+			g.UnseenSuccessRatePct, g.UnseenSolved, g.UnseenTotal,
+			g.SeenSuccessRatePct, g.SeenSolved, g.SeenTotal, g.GeneralizationGapPct)
+	} else {
+		fmt.Fprintf(&b, "   N/A - %s\n", g.Note)
+	}
+	return b.String()
 }

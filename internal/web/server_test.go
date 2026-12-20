@@ -1,12 +1,22 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sokoban-fruit-fly/internal/config"
+	"sokoban-fruit-fly/internal/connectome"
 	"sokoban-fruit-fly/internal/eval"
+	"sokoban-fruit-fly/internal/features"
 	"sokoban-fruit-fly/internal/games/sokoban"
+	"sokoban-fruit-fly/internal/readout"
+	"sokoban-fruit-fly/internal/retina"
+	"sokoban-fruit-fly/internal/train"
 	"strings"
 	"testing"
 )
@@ -256,8 +266,8 @@ func TestPerLevelCheckpointsDoNotOverwrite(t *testing.T) {
 	if !strings.Contains(rb, `"resumed":true`) {
 		t.Fatalf("expected resumed:true in stream:\n%s", rb)
 	}
-	if !strings.Contains(rb, `"best_wins":1`) {
-		t.Fatalf("expected best_wins:1 in done event:\n%s", rb)
+	if !strings.Contains(rb, `"final_wins":1`) {
+		t.Fatalf("expected final_wins:1 in done event:\n%s", rb)
 	}
 }
 
@@ -307,5 +317,176 @@ func TestGenerateRandomLevelWithWalls(t *testing.T) {
 	h.ServeHTTP(recP, reqP)
 	if recP.Code != http.StatusOK {
 		t.Fatalf("predict random01 status = %d, body=%s", recP.Code, recP.Body.String())
+	}
+}
+
+// streamedEpisodes parses the "episode" SSE events of a training stream.
+func streamedEpisodes(t *testing.T, body string) []train.Metric {
+	t.Helper()
+	var out []train.Metric
+	sc := bufio.NewScanner(strings.NewReader(body))
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	event := ""
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case strings.HasPrefix(line, "event: "):
+			event = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: ") && event == "episode":
+			var m train.Metric
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &m); err != nil {
+				t.Fatalf("bad episode event: %v", err)
+			}
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// The browser must train exactly like `fly train`: same trainer, same
+// defaults, same seed => identical per-episode metrics.
+func TestWebTrainingMatchesCLITrainer(t *testing.T) {
+	defaults := config.Config{
+		NetworkMode: "lightweight", Episodes: 40, MaxSteps: 60, MaxStateVisits: 20,
+		LearningRate: 0.02, Gamma: 0.99, ShapingScale: 2.0, NormalizeFeatures: true,
+		NormalizeAdvantage: true, BatchEpisodes: 4, EntropyCoef: 0.01,
+		TempStart: 2.0, TempEnd: 0.5, Seed: 7, Neurons: 64, ConnectomeTicks: 48,
+	}
+	srv := NewServer(Config{GraphDir: "../../data/connectome", OutputDir: t.TempDir(), Neurons: 64, Seed: 7, Defaults: defaults})
+	req := httptest.NewRequest(http.MethodGet, "/api/train/stream?level=level01,level02&network_mode=lightweight&save=false", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	web := streamedEpisodes(t, rec.Body.String())
+
+	var levels []train.Level
+	for _, n := range []string{"level01", "level02"} {
+		b, err := sokoban.Load(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		levels = append(levels, train.Level{Name: n, Board: b})
+	}
+	ex := features.New(7, 64)
+	cli, err := (&train.Trainer{
+		Levels: levels, Extractor: ex.Extract, Policy: readout.NewMLP(ex.Dimension(), 0, 7),
+		Config: train.Config{
+			Episodes: 40, MaxSteps: 60, MaxStateVisits: 20, LearningRate: 0.02, Gamma: 0.99, Seed: 7,
+			Neurons: 64, ShapingScale: 2.0, NormalizeFeatures: true, NormalizeAdvantage: true,
+			BatchEpisodes: 4, EntropyCoef: 0.01, TempStart: 2.0, TempEnd: 0.5,
+		},
+	}).Fit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(web) != len(cli) || len(cli) != 40 {
+		t.Fatalf("episode count web=%d cli=%d, want 40", len(web), len(cli))
+	}
+	for i := range cli {
+		w, c := web[i], cli[i]
+		if w.Level != c.Level || w.Steps != c.Steps || w.Success != c.Success || w.Loop != c.Loop ||
+			w.Deadlock != c.Deadlock || math.Abs(w.Reward-c.Reward) > 1e-9 {
+			t.Fatalf("episode %d differs: web=%+v cli=%+v", i+1, w, c)
+		}
+	}
+}
+
+func TestStatusExposesCLIDefaults(t *testing.T) {
+	srv := NewServer(Config{OutputDir: t.TempDir(), Neurons: 64, Seed: 1, Defaults: config.Config{
+		Episodes: 123, LearningRate: 0.05, BatchEpisodes: 3, ShapingScale: 1.5,
+	}})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	var out struct {
+		Defaults map[string]any `json:"defaults"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Defaults["episodes"] != float64(123) || out.Defaults["learning_rate"] != 0.05 ||
+		out.Defaults["batch_episodes"] != float64(3) || out.Defaults["shaping_scale"] != 1.5 {
+		t.Fatalf("defaults not exposed: %v", out.Defaults)
+	}
+	if out.Defaults["max_state_visits"] != float64(50) {
+		t.Fatalf("unset fields should fall back to default.json values: %v", out.Defaults)
+	}
+}
+
+// Connectome encoding in the browser must use the same stimulus/threshold/window
+// options as the CLI, not only the tick count.
+func TestWebConnectomeUsesConfiguredOptions(t *testing.T) {
+	graphDir := "../../data/connectome"
+	if _, err := os.Stat(filepath.Join(graphDir, "graph.bin")); err != nil {
+		t.Skip("connectome graph not built")
+	}
+	d := config.Config{NetworkMode: "connectome", StimulusCurrent: 0.9, NeuronThreshold: 0.2, FeatureWindows: 2, ConnectomeTicks: 8}
+	srv := NewServer(Config{GraphDir: graphDir, OutputDir: t.TempDir(), Neurons: 64, Seed: 1, ConnectomeTicks: 8, Defaults: d})
+	srv.mu.Lock()
+	webEx, err := srv.getExtractorLocked("connectome", 1, 64)
+	srv.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _, err := connectome.Load(graphDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliEx, err := features.NewConnectomeWithOptions(g, retina.ConnectomeOptions{Ticks: 8, Windows: 2, StimulusCurrent: 0.9, Threshold: 0.2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if webEx.Dimension() != cliEx.Dimension() || webEx.Dimension() != 2048 {
+		t.Fatalf("dimension web=%d cli=%d, want 2048 (2 windows x 1024)", webEx.Dimension(), cliEx.Dimension())
+	}
+	b, _ := sokoban.Load("level01")
+	xw, err := webEx.Extract(b, b.Start())
+	if err != nil {
+		t.Fatal(err)
+	}
+	xc, _ := cliEx.Extract(b, b.Start())
+	for i := range xc {
+		if xw[i] != xc[i] {
+			t.Fatalf("feature %d differs: web=%v cli=%v", i, xw[i], xc[i])
+		}
+	}
+}
+
+func TestEvalReportCarriesAllFiveIndicators(t *testing.T) {
+	srv := NewServer(Config{GraphDir: "../../data/connectome", OutputDir: t.TempDir(), Neurons: 64, Seed: 1})
+	h := srv.Handler()
+	train := httptest.NewRecorder()
+	h.ServeHTTP(train, httptest.NewRequest(http.MethodGet, "/api/train/stream?level=level01&network_mode=lightweight&episodes=30&max_steps=30&save=false", nil))
+	if train.Code != http.StatusOK {
+		t.Fatalf("train status = %d", train.Code)
+	}
+	// level01 was trained; level02 is unseen => all five indicators are computable.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/eval", bytes.NewBufferString(`{"network_mode":"lightweight","levels":"level01,level02","max_steps":30}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("eval status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var rep eval.Report
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.SuccessRate.TotalLevels != 2 {
+		t.Fatalf("success_rate = %+v", rep.SuccessRate)
+	}
+	if !rep.Convergence.Available || rep.Convergence.TotalEpisodes != 30 {
+		t.Fatalf("convergence missing: %+v", rep.Convergence)
+	}
+	if !rep.TrainingEffectiveness.Available {
+		t.Fatalf("training_effectiveness missing: %+v", rep.TrainingEffectiveness)
+	}
+	if !rep.Generalization.Available || rep.Generalization.UnseenTotal != 1 || rep.Generalization.SeenTotal != 1 {
+		t.Fatalf("generalization missing: %+v", rep.Generalization)
+	}
+	text := eval.FormatSummary(rep)
+	for _, want := range []string{"1. Tingkat keberhasilan", "2. Efisiensi langkah", "3. Konvergensi", "4. Efektivitas pelatihan", "5. Generalisasi"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("summary missing %q:\n%s", want, text)
+		}
 	}
 }

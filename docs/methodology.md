@@ -39,3 +39,8 @@ advantage normalization (`normalize_advantage`) and entropy regularization (`ent
 The policy parameters are updated in the direction that increases
 `A_t log pi(a_t | x_t) + entropy_coef * H(pi)`, while the baseline updates along
 `(G_t - V(x_t)) grad V(x_t)` to minimize squared return error `0.5 * (V(x_t) - G_t)^2`.
+
+The CLI (`fly train`) and the web UI (`fly web`) share one training loop,
+`train.Trainer`, and one evaluator, `eval.RunSuite`. Both terminate an episode as a
+loop once a state has been visited `max_state_visits` times, so training, evaluation,
+and the random baseline agree on when an episode ends.

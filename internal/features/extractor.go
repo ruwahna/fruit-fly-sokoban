@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"sokoban-fruit-fly/internal/connectome"
 	"sokoban-fruit-fly/internal/game"
@@ -14,6 +15,10 @@ import (
 const maxFeatureCache = 16384
 
 type Extractor struct {
+	// mu serializes Extract: the encoder reuses simulation buffers and the
+	// cache is a plain map, while the web server may call Extract from
+	// concurrent requests (training stream, predict, eval).
+	mu        sync.Mutex
 	encoder   *retina.Encoder
 	dimension int
 	cache     map[string][]float64
@@ -37,6 +42,8 @@ func New(seed int64, neurons int) *Extractor {
 }
 
 func (e *Extractor) Extract(board sokoban.Board, s sokoban.State) ([]float64, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	var key string
 	if e.cache != nil {
 		key = stateCacheKey(board, s)

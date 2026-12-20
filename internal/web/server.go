@@ -3,12 +3,9 @@ package web
 import (
 	"context"
 	"embed"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"math"
-	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,17 +14,23 @@ import (
 	"sync"
 	"time"
 
+	"sokoban-fruit-fly/internal/config"
 	"sokoban-fruit-fly/internal/connectome"
 	"sokoban-fruit-fly/internal/eval"
 	"sokoban-fruit-fly/internal/features"
 	"sokoban-fruit-fly/internal/game"
 	"sokoban-fruit-fly/internal/games/sokoban"
 	"sokoban-fruit-fly/internal/readout"
+	"sokoban-fruit-fly/internal/retina"
 	"sokoban-fruit-fly/internal/train"
 )
 
 //go:embed static/*
 var staticFiles embed.FS
+
+// fallbackShapingScale is used when shaping is switched on from the browser but
+// the loaded configuration has shaping disabled.
+const fallbackShapingScale = 2.0
 
 type Config struct {
 	Addr            string
@@ -36,6 +39,53 @@ type Config struct {
 	Neurons         int
 	Seed            int64
 	ConnectomeTicks int
+	// Defaults carries the CLI configuration (configs/default.json plus flag
+	// overrides). Training, evaluation, and connectome encoding in the web UI
+	// start from these values so they match `fly train` / `fly eval`.
+	Defaults config.Config
+}
+
+// withDefaults fills every unset field of c with the values shipped in
+// configs/default.json, so a Server built without a config file still trains
+// with the same recipe as the CLI.
+func withDefaults(c config.Config) config.Config {
+	if c.NetworkMode == "" {
+		c.NetworkMode = "lightweight"
+	}
+	if c.Episodes <= 0 {
+		c.Episodes = 500
+	}
+	if c.MaxSteps <= 0 {
+		c.MaxSteps = 200
+	}
+	if c.MaxStateVisits <= 0 {
+		c.MaxStateVisits = 50
+	}
+	if c.LearningRate <= 0 {
+		c.LearningRate = 0.01
+	}
+	if c.Gamma <= 0 {
+		c.Gamma = 0.99
+	}
+	if c.BatchEpisodes <= 0 {
+		c.BatchEpisodes = 9
+	}
+	if c.TempStart <= 0 && c.TempEnd <= 0 {
+		c.TempStart, c.TempEnd = 2.0, 0.5
+	}
+	if c.ConnectomeTicks <= 0 {
+		c.ConnectomeTicks = 48
+	}
+	if c.FeatureWindows <= 0 {
+		c.FeatureWindows = 1
+	}
+	if c.StimulusCurrent <= 0 {
+		c.StimulusCurrent = 0.5
+	}
+	if c.NeuronThreshold <= 0 {
+		c.NeuronThreshold = 0.15
+	}
+	return c
 }
 
 type Server struct {
@@ -56,23 +106,12 @@ type Server struct {
 	customOrder     []string
 	customRaw       map[string]string
 	lastMetrics     []train.Metric
-	lastTrace       []TraceStep
+	lastTrace       []train.TraceStep
 	trainCancel     context.CancelFunc
 	isTraining      bool
 
 	connectomeAvailable bool
 	connectomeMeta      *connectome.Meta
-}
-
-type TraceStep struct {
-	Step      int       `json:"step"`
-	Action    string    `json:"action"`
-	Reward    float64   `json:"reward"`
-	Return    float64   `json:"return"`
-	Value     float64   `json:"value"`
-	Advantage float64   `json:"advantage"`
-	Probs     []float64 `json:"probs"`
-	Legal     []string  `json:"legal"`
 }
 
 type LevelInfo struct {
@@ -131,6 +170,19 @@ func NewServer(cfg Config) *Server {
 	if cfg.ConnectomeTicks <= 0 {
 		cfg.ConnectomeTicks = 48
 	}
+	zeroDefaults := cfg.Defaults == (config.Config{})
+	cfg.Defaults = withDefaults(cfg.Defaults)
+	if zeroDefaults {
+		// No CLI config supplied: use the built-in recipe, which is the
+		// shipped default.json (shaping + feature normalization on).
+		cfg.Defaults.ShapingScale = fallbackShapingScale
+		cfg.Defaults.NormalizeFeatures = true
+		cfg.Defaults.NormalizeAdvantage = true
+		cfg.Defaults.EntropyCoef = 0.01
+	}
+	cfg.Defaults.ConnectomeTicks = cfg.ConnectomeTicks
+	cfg.Defaults.Neurons = cfg.Neurons
+	cfg.Defaults.Seed = cfg.Seed
 
 	s := &Server{
 		cfg:           cfg,
@@ -227,7 +279,13 @@ func (s *Server) getExtractorLocked(mode string, seed int64, neurons int) (*feat
 		if loadErr != nil {
 			return nil, fmt.Errorf("gagal memuat connectome dari %s: %w", s.cfg.GraphDir, loadErr)
 		}
-		ex, err = features.NewConnectome(g, s.cfg.ConnectomeTicks)
+		d := s.cfg.Defaults
+		ex, err = features.NewConnectomeWithOptions(g, retina.ConnectomeOptions{
+			Ticks:           s.cfg.ConnectomeTicks,
+			Windows:         d.FeatureWindows,
+			StimulusCurrent: float32(d.StimulusCurrent),
+			Threshold:       float32(d.NeuronThreshold),
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -338,6 +396,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"saved_checkpoints":    s.listSavedCheckpoints(s.activeMode),
 		"connectome_available": s.connectomeAvailable,
 		"output_dir":           s.cfg.OutputDir,
+		"defaults":             s.defaultsDTO(),
 	}
 	if s.connectomeMeta != nil {
 		resp["connectome_meta"] = map[string]any{
@@ -346,6 +405,35 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// defaultsDTO exposes the CLI defaults so the browser forms start from the
+// same values as `fly train` / `fly eval`.
+func (s *Server) defaultsDTO() map[string]any {
+	d := s.cfg.Defaults
+	return map[string]any{
+		"network_mode":        d.NetworkMode,
+		"neurons":             d.Neurons,
+		"seed":                d.Seed,
+		"episodes":            d.Episodes,
+		"max_steps":           d.MaxSteps,
+		"max_state_visits":    d.MaxStateVisits,
+		"learning_rate":       d.LearningRate,
+		"gamma":               d.Gamma,
+		"shaping_scale":       d.ShapingScale,
+		"normalize_features":  d.NormalizeFeatures,
+		"top_k_features":      d.TopKFeatures,
+		"normalize_advantage": d.NormalizeAdvantage,
+		"batch_episodes":      d.BatchEpisodes,
+		"entropy_coef":        d.EntropyCoef,
+		"temp_start":          d.TempStart,
+		"temp_end":            d.TempEnd,
+		"hidden_dim":          d.HiddenDim,
+		"connectome_ticks":    d.ConnectomeTicks,
+		"feature_windows":     d.FeatureWindows,
+		"stimulus_current":    d.StimulusCurrent,
+		"neuron_threshold":    d.NeuronThreshold,
+	}
 }
 
 func boardToDTO(b sokoban.Board) BoardDTO {
@@ -676,7 +764,7 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := EvalRequest{
-		MaxSteps:             100,
+		MaxSteps:             s.cfg.Defaults.MaxSteps,
 		Levels:               "all",
 		ConvergenceTolerance: 5.0,
 	}
@@ -686,7 +774,7 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 		req.NetworkMode = r.URL.Query().Get("network_mode")
 		req.Neurons = parseIntParam(r, "neurons", s.cfg.Neurons)
 		req.Seed = parseInt64Param(r, "seed", s.cfg.Seed)
-		req.MaxSteps = parseIntParam(r, "max_steps", 100)
+		req.MaxSteps = parseIntParam(r, "max_steps", s.cfg.Defaults.MaxSteps)
 		if lvls := r.URL.Query().Get("levels"); lvls != "" {
 			req.Levels = lvls
 		}
@@ -697,7 +785,7 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 		req.SaveReport = r.URL.Query().Get("save_report") == "true"
 	}
 	if req.MaxSteps <= 0 {
-		req.MaxSteps = 100
+		req.MaxSteps = s.cfg.Defaults.MaxSteps
 	}
 	if strings.TrimSpace(req.Levels) == "" {
 		req.Levels = "all"
@@ -784,6 +872,7 @@ func (s *Server) handleEval(w http.ResponseWriter, r *http.Request) {
 		ConvergenceTolerance: req.ConvergenceTolerance,
 		RandomEpisodes:       req.RandomEpisodes,
 		Seed:                 seed,
+		MaxStateVisits:       s.cfg.Defaults.MaxStateVisits,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -833,6 +922,126 @@ func parseInt64Param(r *http.Request, key string, def int64) int64 {
 	return n
 }
 
+// trainParams are the knobs of one training run. They default to the same
+// values the CLI reads from configs/default.json, so a run started from the
+// browser matches `fly train` unless the user changes a field.
+type trainParams struct {
+	Episodes int
+	MaxSteps int
+	Seed     int64
+	Neurons  int
+	Cfg      train.Config
+	Hidden   int
+}
+
+func parseBoolParam(r *http.Request, key string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(key)))
+	switch v {
+	case "true", "1", "on", "yes":
+		return true
+	case "false", "0", "off", "no":
+		return false
+	}
+	return def
+}
+
+func (s *Server) parseTrainParams(r *http.Request) trainParams {
+	d := s.cfg.Defaults
+	episodes := parseIntParam(r, "episodes", d.Episodes)
+	if episodes < 1 {
+		episodes = 1
+	}
+	if episodes > 100000 {
+		episodes = 100000
+	}
+	maxSteps := parseIntParam(r, "max_steps", d.MaxSteps)
+	if maxSteps < 5 {
+		maxSteps = 5
+	}
+	seed := parseInt64Param(r, "seed", s.cfg.Seed)
+	neurons := parseIntParam(r, "neurons", s.cfg.Neurons)
+
+	shapingScale := d.ShapingScale
+	if q := r.URL.Query().Get("shaping"); q != "" {
+		if parseBoolParam(r, "shaping", shapingScale > 0) {
+			if shapingScale <= 0 {
+				shapingScale = fallbackShapingScale
+			}
+		} else {
+			shapingScale = 0
+		}
+	}
+	shapingScale = parseFloatParam(r, "shaping_scale", shapingScale)
+
+	return trainParams{
+		Episodes: episodes,
+		MaxSteps: maxSteps,
+		Seed:     seed,
+		Neurons:  neurons,
+		Hidden:   parseIntParam(r, "hidden_dim", d.HiddenDim),
+		Cfg: train.Config{
+			Episodes:           episodes,
+			MaxSteps:           maxSteps,
+			MaxStateVisits:     parseIntParam(r, "max_state_visits", d.MaxStateVisits),
+			LearningRate:       parseFloatParam(r, "lr", d.LearningRate),
+			Gamma:              parseFloatParam(r, "gamma", d.Gamma),
+			Seed:               seed,
+			Neurons:            neurons,
+			ShapingScale:       shapingScale,
+			NormalizeFeatures:  parseBoolParam(r, "normalize_features", d.NormalizeFeatures),
+			TopKFeatures:       parseIntParam(r, "top_k_features", d.TopKFeatures),
+			NormalizeAdvantage: parseBoolParam(r, "normalize_advantage", d.NormalizeAdvantage),
+			BatchEpisodes:      parseIntParam(r, "batch_episodes", d.BatchEpisodes),
+			EntropyCoef:        parseFloatParam(r, "entropy_coef", d.EntropyCoef),
+			TempStart:          parseFloatParam(r, "temp_start", d.TempStart),
+			TempEnd:            parseFloatParam(r, "temp_end", d.TempEnd),
+		},
+	}
+}
+
+// resolveTrainLevels accepts a level name, a comma-separated list, or "all"
+// (built-in levels plus generated random levels).
+func (s *Server) resolveTrainLevels(spec string) ([]train.Level, error) {
+	var levels []train.Level
+	seen := map[string]bool{}
+	add := func(name string, b sokoban.Board) {
+		if !seen[name] {
+			seen[name] = true
+			levels = append(levels, train.Level{Name: name, Board: b})
+		}
+	}
+	for _, raw := range strings.Split(spec, ",") {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if strings.EqualFold(name, "all") {
+			for _, n := range sokoban.LevelNames() {
+				if b, err := sokoban.Load(n); err == nil {
+					add(n, b)
+				}
+			}
+			s.mu.Lock()
+			for _, n := range s.customOrder {
+				add(n, s.customLevels[n])
+			}
+			s.mu.Unlock()
+			continue
+		}
+		b, err := s.loadBoard(name)
+		if err != nil {
+			return nil, err
+		}
+		add(name, b)
+	}
+	if len(levels) == 0 {
+		return nil, fmt.Errorf("at least one level must be specified")
+	}
+	return levels, nil
+}
+
+// handleTrainStream trains with train.Trainer, the exact code path used by
+// `fly train`, and streams every episode to the browser over SSE.
 func (s *Server) handleTrainStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -840,54 +1049,27 @@ func (s *Server) handleTrainStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	levelName := r.URL.Query().Get("level")
+	levelName := strings.TrimSpace(r.URL.Query().Get("level"))
 	if levelName == "" {
 		levelName = "level01"
 	}
 	mode := r.URL.Query().Get("network_mode")
 	if mode == "" {
+		mode = s.cfg.Defaults.NetworkMode
+	}
+	if mode == "" {
 		mode = "lightweight"
 	}
-	episodes := parseIntParam(r, "episodes", 80)
-	if episodes < 1 {
-		episodes = 1
-	}
-	if episodes > 100000 {
-		episodes = 100000
-	}
-	maxSteps := parseIntParam(r, "max_steps", 60)
-	if maxSteps < 5 {
-		maxSteps = 5
-	}
-	lr := parseFloatParam(r, "lr", 0.05)
-	gamma := parseFloatParam(r, "gamma", 0.99)
-	seed := parseInt64Param(r, "seed", s.cfg.Seed)
-	neurons := parseIntParam(r, "neurons", s.cfg.Neurons)
-	save := r.URL.Query().Get("save") == "true"
-	shaping := r.URL.Query().Get("shaping") == "true"
-	resume := r.URL.Query().Get("resume") == "true"
+	params := s.parseTrainParams(r)
+	save := parseBoolParam(r, "save", false)
+	resume := parseBoolParam(r, "resume", false)
 
-	var levels []train.Level
-	if levelName == "all" {
-		for _, n := range sokoban.LevelNames() {
-			b, err := sokoban.Load(n)
-			if err == nil {
-				levels = append(levels, train.Level{Name: n, Board: b})
-			}
-		}
-		s.mu.Lock()
-		for _, n := range s.customOrder {
-			levels = append(levels, train.Level{Name: n, Board: s.customLevels[n]})
-		}
-		s.mu.Unlock()
-	} else {
-		b, err := s.loadBoard(levelName)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		levels = append(levels, train.Level{Name: levelName, Board: b})
+	levels, err := s.resolveTrainLevels(levelName)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	multi := len(levels) > 1
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -909,26 +1091,28 @@ func (s *Server) handleTrainStream(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	s.trainCancel = cancel
 	s.isTraining = true
-	ex, err := s.getExtractorLocked(mode, seed, neurons)
+	ex, err := s.getExtractorLocked(mode, params.Seed, params.Neurons)
 	if err != nil {
 		s.isTraining = false
 		s.trainCancel = nil
 		s.mu.Unlock()
+		cancel()
 		sendEvent("error", map[string]string{"error": err.Error()})
 		return
 	}
-	// Resume from saved per-level policy when requested; otherwise start fresh.
+	// Resume from a saved per-level policy when requested; otherwise start
+	// fresh exactly like `fly train` (readout.NewMLP).
 	var pol *readout.Policy
 	resumed := false
-	if resume && levelName != "all" {
-		existing, trained, _ := s.resolvePolicyLocked(mode, levelName, ex.Dimension())
+	if resume && !multi {
+		existing, trained, _ := s.resolvePolicyLocked(mode, levels[0].Name, ex.Dimension())
 		if trained {
 			pol = clonePolicy(existing)
 			resumed = true
 		}
 	}
 	if pol == nil {
-		pol = readout.New(ex.Dimension())
+		pol = readout.NewMLP(ex.Dimension(), params.Hidden, params.Seed)
 	}
 	s.mu.Unlock()
 
@@ -940,273 +1124,88 @@ func (s *Server) handleTrainStream(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}()
 
-	rng := rand.New(rand.NewSource(seed))
-	metrics := make([]train.Metric, 0, episodes)
-	var lastTrace []TraceStep
-	trainStart := time.Now()
-
 	sendEvent("start", map[string]any{
-		"level":        levelName,
-		"network_mode": mode,
-		"episodes":     episodes,
-		"feature_dim":  ex.Dimension(),
-		"shaping":      shaping,
-		"resumed":      resumed,
+		"level":          levelName,
+		"network_mode":   mode,
+		"episodes":       params.Episodes,
+		"feature_dim":    ex.Dimension(),
+		"shaping":        params.Cfg.ShapingScale > 0,
+		"shaping_scale":  params.Cfg.ShapingScale,
+		"batch_episodes": params.Cfg.BatchEpisodes,
+		"resumed":        resumed,
 	})
 
-	var bestPolicy *readout.Policy
-	bestWins := -1
-	bestSteps := 1 << 30
-	bestReward := math.Inf(-1)
-	bestEpisode := 0
-	evalEvery := episodes / 40
-	if evalEvery < 10 {
-		evalEvery = 10
+	var lastTrace []train.TraceStep
+	trainStart := time.Now()
+	trainer := &train.Trainer{
+		Levels:    levels,
+		Extractor: ex.Extract,
+		Policy:    pol,
+		Config:    params.Cfg,
+		Context:   ctx,
+		OnEpisode: func(m train.Metric, trace []train.TraceStep) {
+			lastTrace = trace
+			sendEvent("episode", m)
+		},
 	}
-	firstWinEvaluated := false
-
-	considerBest := func(ep int) {
-		wins, totalR, totalS := greedyEvalScore(levels, pol, ex, maxSteps)
-		better := false
-		if wins > bestWins {
-			better = true
-		} else if wins == bestWins {
-			if wins > 0 && totalS < bestSteps {
-				better = true
-			} else if totalS == bestSteps && totalR > bestReward {
-				better = true
-			} else if wins == 0 && totalR > bestReward {
-				better = true
-			}
-		}
-		if better {
-			bestPolicy = clonePolicy(pol)
-			bestWins = wins
-			bestSteps = totalS
-			bestReward = totalR
-			bestEpisode = ep
-		}
+	metrics, err := trainer.Fit()
+	if err != nil {
+		sendEvent("error", map[string]string{"error": err.Error()})
+		return
 	}
+	stopped := trainer.Stopped
 
-	stopped := false
-	for ep := 1; ep <= episodes; ep++ {
-		select {
-		case <-ctx.Done():
-			stopped = true
-		default:
-		}
-		if stopped {
-			break
-		}
-
-		epStart := time.Now()
-		lvl := levels[(ep-1)%len(levels)]
-		board := lvl.Board
-		state := board.Start()
-		transitions := []readout.Transition{}
-		epTrace := []TraceStep{}
-		epRewards := []float64{}
-		visited := map[string]int{board.Key(state): 1}
-		reward := 0.0
-		steps := 0
-		success, deadlock, timeout := false, false, false
-
-		for step := 0; step < maxSteps; step++ {
-			x, e := ex.Extract(board, state)
-			if e != nil {
-				sendEvent("error", map[string]string{"error": e.Error()})
-				return
-			}
-			legal := train.Legal(board, state)
-			if len(legal) == 0 {
-				deadlock = true
-				reward -= 10
-				if len(epRewards) > 0 {
-					epRewards[len(epRewards)-1] -= 10
-					epTrace[len(epTrace)-1].Reward -= 10
-				}
-				break
-			}
-			probs, e := pol.Probs(x, legal)
-			if e != nil {
-				sendEvent("error", map[string]string{"error": e.Error()})
-				return
-			}
-			val := pol.Value(x)
-			a := readout.Sample(probs, legal, rng)
-			transitions = append(transitions, readout.Transition{
-				Features: pol.PrepareInput(x),
-				Action:   a,
-				Probs:    probs,
-				Value:    val,
-			})
-
-			prevState := state
-			next, moved, e := board.Step(state, a)
-			if e != nil {
-				sendEvent("error", map[string]string{"error": e.Error()})
-				return
-			}
-			steps++
-			stepReward := -1.0
-			if !moved {
-				stepReward = -2.0
-			}
-
-			if shaping {
-				prevOn := countBoxesOnTarget(board, prevState)
-				nextOn := countBoxesOnTarget(board, next)
-				stepReward += float64(nextOn-prevOn) * 20.0
-
-				prevBoxDist := sumBoxToNearestTarget(board, prevState)
-				nextBoxDist := sumBoxToNearestTarget(board, next)
-				stepReward += float64(prevBoxDist-nextBoxDist) * 2.0
-
-				if nextBoxDist == prevBoxDist {
-					prevPDist := playerToNearestUnplacedBox(board, prevState)
-					nextPDist := playerToNearestUnplacedBox(board, next)
-					if prevPDist > 0 && nextPDist > 0 {
-						stepReward += float64(prevPDist-nextPDist) * 0.4
-					}
-				}
-
-				k := board.Key(next)
-				if visited[k] > 0 {
-					stepReward -= 1.5
-				}
-				visited[k]++
-			}
-
-			stepEndedWin := false
-			stepEndedDead := false
-			if board.Won(next) {
-				stepReward += 100
-				success = true
-				stepEndedWin = true
-			}
-			state = next
-			if !stepEndedWin && board.Deadlocked(state) {
-				stepReward -= 10
-				deadlock = true
-				stepEndedDead = true
-			}
-
-			reward += stepReward
-			epRewards = append(epRewards, stepReward)
-
-			legalStrs := make([]string, len(legal))
-			for i, la := range legal {
-				legalStrs[i] = la.String()
-			}
-			epTrace = append(epTrace, TraceStep{
-				Step:   steps,
-				Action: a.String(),
-				Reward: stepReward,
-				Value:  val,
-				Probs:  probs,
-				Legal:  legalStrs,
-			})
-
-			if stepEndedWin || stepEndedDead {
-				break
-			}
-		}
-
-		if !success && !deadlock {
-			timeout = true
-		}
-
-		// Standard discounted return: G_t = r_t + gamma * G_{t+1}.
-		ret := 0.0
-		for i := len(transitions) - 1; i >= 0; i-- {
-			ret = epRewards[i] + gamma*ret
-			transitions[i].Return = ret
-			if i < len(epTrace) {
-				epTrace[i].Return = ret
-				epTrace[i].Advantage = ret - transitions[i].Value
-			}
-		}
-		if pol.HiddenDim > 0 {
-			pol.UpdateWithOptions(transitions, lr, readout.UpdateOptions{NormalizeAdvantage: true, EntropyCoef: 0.05})
-		} else {
-			stabilizedUpdate(pol, transitions, lr)
-		}
-
-		m := train.Metric{
-			Episode:    ep,
-			Level:      lvl.Name,
-			Reward:     reward,
-			Steps:      steps,
-			Success:    success,
-			Deadlock:   deadlock,
-			Timeout:    timeout,
-			DurationMS: time.Since(epStart).Milliseconds(),
-		}
-		metrics = append(metrics, m)
-		lastTrace = epTrace
-
-		sendEvent("episode", m)
-
-		if (success && !firstWinEvaluated) || ep%evalEvery == 0 || ep == episodes {
-			if success {
-				firstWinEvaluated = true
-			}
-			considerBest(ep)
+	// Greedy check of the trained policy with the same evaluator as `fly eval`.
+	finalWins, finalAvgSteps := 0, 0.0
+	if len(metrics) > 0 {
+		if rep, e := eval.RunSuite(levels, pol, ex, eval.SuiteOptions{
+			MaxSteps:       params.MaxSteps,
+			MaxStateVisits: params.Cfg.MaxStateVisits,
+			Seed:           params.Seed,
+		}); e == nil {
+			finalWins = rep.SuccessRate.SolvedLevels
+			finalAvgSteps = rep.StepEfficiency.AvgStepsSolved
 		}
 	}
 
-	if bestPolicy != nil {
-		pol = bestPolicy
-	}
-
-	// Store trained policy in memory (both active and per-level key).
-	s.mu.Lock()
-	s.activePolicy = pol
-	s.policyTrained = true
-	s.trainedEpisodes = len(metrics)
-	s.lastMetrics = metrics
-	s.lastTrace = lastTrace
 	srcLabel := fmt.Sprintf("Model tersimpan: %s (%s, %d episode)", levelName, mode, len(metrics))
-	if bestEpisode > 0 {
-		srcLabel = fmt.Sprintf("Best model: %s (%s, ep %d/%d, menang greedy %d/%d)", levelName, mode, bestEpisode, len(metrics), bestWins, len(levels))
-	}
-	s.policySource = srcLabel
-	if levelName != "all" {
-		key := policyKey(mode, levelName)
-		s.levelPolicies[key] = pol
-		s.levelSources[key] = srcLabel
-	} else {
+	if len(metrics) > 0 {
+		srcLabel = fmt.Sprintf("Model: %s (%s, %d episode, menang greedy %d/%d)", levelName, mode, len(metrics), finalWins, len(levels))
+		s.mu.Lock()
+		s.activePolicy = pol
+		s.policyTrained = true
+		s.trainedEpisodes = len(metrics)
+		s.lastMetrics = metrics
+		s.lastTrace = lastTrace
+		s.policySource = srcLabel
 		for _, lvl := range levels {
 			key := policyKey(mode, lvl.Name)
 			s.levelPolicies[key] = pol
 			s.levelSources[key] = srcLabel
 		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
 	savedPath := ""
 	if save && len(metrics) > 0 {
 		if err := os.MkdirAll(s.cfg.OutputDir, 0755); err == nil {
 			ckpt := filepath.Join(s.cfg.OutputDir, "checkpoint.json")
 			_ = pol.Save(ckpt)
-			saveMetrics(s.cfg.OutputDir, metrics)
+			_ = train.WriteMetrics(s.cfg.OutputDir, metrics)
 			savedPath = ckpt
 		}
 		perLvlDir := filepath.Join(s.cfg.OutputDir, "checkpoints", mode)
 		if err := os.MkdirAll(perLvlDir, 0755); err == nil {
-			if levelName != "all" {
-				pPath := s.checkpointPath(mode, levelName)
-				if err := pol.Save(pPath); err == nil {
+			for _, lvl := range levels {
+				pPath := s.checkpointPath(mode, lvl.Name)
+				if err := pol.Save(pPath); err == nil && !multi {
 					savedPath = pPath
 					s.mu.Lock()
-					s.levelSources[policyKey(mode, levelName)] = fmt.Sprintf("Checkpoint tersimpan: %s", pPath)
+					s.levelSources[policyKey(mode, lvl.Name)] = fmt.Sprintf("Checkpoint tersimpan: %s", pPath)
 					s.mu.Unlock()
 				}
-			} else {
-				for _, lvl := range levels {
-					pPath := s.checkpointPath(mode, lvl.Name)
-					_ = pol.Save(pPath)
-				}
+			}
+			if multi {
 				savedPath = perLvlDir
 			}
 		}
@@ -1219,193 +1218,19 @@ func (s *Server) handleTrainStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sendEvent("done", map[string]any{
-		"stopped":      stopped,
-		"episodes":     len(metrics),
-		"elapsed_ms":   time.Since(trainStart).Milliseconds(),
-		"saved_path":   savedPath,
-		"trace":        traceOut,
-		"policy_info":  s.policySource,
-		"resumed":      resumed,
-		"best_episode": bestEpisode,
-		"best_wins":    bestWins,
-		"best_total":   len(levels),
-		"best_steps":   bestSteps,
-		"best_reward":  bestReward,
+		"stopped":         stopped,
+		"episodes":        len(metrics),
+		"elapsed_ms":      time.Since(trainStart).Milliseconds(),
+		"saved_path":      savedPath,
+		"trace":           traceOut,
+		"policy_info":     srcLabel,
+		"resumed":         resumed,
+		"final_wins":      finalWins,
+		"final_total":     len(levels),
+		"final_avg_steps": finalAvgSteps,
+		"active_features": pol.Normalizer.ActiveCount(),
+		"feature_dim":     ex.Dimension(),
 	})
-}
-
-func saveMetrics(outputDir string, metrics []train.Metric) {
-	if f, err := os.Create(filepath.Join(outputDir, "training.csv")); err == nil {
-		w := csv.NewWriter(f)
-		_ = w.Write([]string{"episode", "level", "reward", "steps", "success", "deadlock", "timeout", "duration_ms"})
-		for _, m := range metrics {
-			_ = w.Write([]string{
-				fmt.Sprint(m.Episode),
-				m.Level,
-				fmt.Sprint(m.Reward),
-				fmt.Sprint(m.Steps),
-				fmt.Sprint(m.Success),
-				fmt.Sprint(m.Deadlock),
-				fmt.Sprint(m.Timeout),
-				fmt.Sprint(m.DurationMS),
-			})
-		}
-		w.Flush()
-		_ = f.Close()
-	}
-	if b, err := json.MarshalIndent(metrics, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(outputDir, "training.json"), b, 0644)
-	}
-}
-
-func absInt(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
-}
-
-func manhattan(a, b game.Position) int {
-	return absInt(a.Row-b.Row) + absInt(a.Col-b.Col)
-}
-
-func countBoxesOnTarget(b sokoban.Board, s sokoban.State) int {
-	n := 0
-	for _, p := range s.Boxes {
-		if b.Targets[p] {
-			n++
-		}
-	}
-	return n
-}
-
-func sumBoxToNearestTarget(b sokoban.Board, s sokoban.State) int {
-	total := 0
-	for _, box := range s.Boxes {
-		if b.Targets[box] {
-			continue
-		}
-		best := 1 << 30
-		for t := range b.Targets {
-			if d := manhattan(box, t); d < best {
-				best = d
-			}
-		}
-		if best < 1<<30 {
-			total += best
-		}
-	}
-	return total
-}
-
-func playerToNearestUnplacedBox(b sokoban.Board, s sokoban.State) int {
-	best := 1 << 30
-	for _, box := range s.Boxes {
-		if b.Targets[box] {
-			continue
-		}
-		if d := manhattan(s.Player, box); d < best {
-			best = d
-		}
-	}
-	if best == 1<<30 {
-		return 0
-	}
-	return best
-}
-
-// stabilizedUpdate applies REINFORCE with clipped scaled advantages,
-// entropy regularization (prevents policy collapse), and gradient clipping.
-func stabilizedUpdate(p *readout.Policy, batch []readout.Transition, lr float64) {
-	if len(batch) == 0 {
-		return
-	}
-	const entropyBeta = 0.05
-	const maxGradNorm = 5.0
-
-	gw := make([][]float64, 4)
-	for a := range gw {
-		gw[a] = make([]float64, p.Dimension)
-	}
-	gb := make([]float64, 4)
-	gv := make([]float64, p.Dimension)
-	gc := 0.0
-
-	for _, t := range batch {
-		// Scale and clamp advantage so a single +100 win never saturates softmax.
-		adv := (t.Return - t.Value) / 25.0
-		if adv > 3.0 {
-			adv = 3.0
-		} else if adv < -3.0 {
-			adv = -3.0
-		}
-
-		// Entropy of legal action distribution.
-		entropy := 0.0
-		for a := 0; a < 4; a++ {
-			if t.Probs[a] > 1e-12 {
-				entropy -= t.Probs[a] * math.Log(t.Probs[a])
-			}
-		}
-
-		for a := 0; a < 4; a++ {
-			pa := t.Probs[a]
-			if pa == 0 {
-				continue
-			}
-			chosen := 0.0
-			if a == int(t.Action) {
-				chosen = 1.0
-			}
-			dz := adv * (pa - chosen)
-			// Add entropy gradient to discourage premature collapse.
-			if pa > 1e-12 {
-				dz += entropyBeta * pa * (math.Log(pa) + entropy)
-			}
-			for i, x := range t.Features {
-				gw[a][i] += dz * x
-			}
-			gb[a] += dz
-		}
-
-		dv := (t.Value - t.Return) / 25.0
-		if dv > 3.0 {
-			dv = 3.0
-		} else if dv < -3.0 {
-			dv = -3.0
-		}
-		for i, x := range t.Features {
-			gv[i] += dv * x
-		}
-		gc += dv
-	}
-
-	invN := 1.0 / float64(len(batch))
-	normSq := 0.0
-	for a := 0; a < 4; a++ {
-		for i := range gw[a] {
-			gw[a][i] *= invN
-			normSq += gw[a][i] * gw[a][i]
-		}
-		gb[a] *= invN
-		normSq += gb[a] * gb[a]
-	}
-	clip := 1.0
-	if norm := math.Sqrt(normSq); norm > maxGradNorm {
-		clip = maxGradNorm / norm
-	}
-
-	for a := 0; a < 4; a++ {
-		for i := range p.Weights[a] {
-			p.Weights[a][i] -= lr * clip * gw[a][i]
-		}
-		p.Bias[a] -= lr * clip * gb[a]
-	}
-	vScale := lr * 0.5 * invN
-	for i := range p.ValueWeights {
-		p.ValueWeights[i] -= vScale * gv[i]
-	}
-	p.ValueBias -= vScale * gc
 }
 
 func clonePolicy(p *readout.Policy) *readout.Policy {
@@ -1440,57 +1265,4 @@ func clonePolicy(p *readout.Policy) *readout.Policy {
 		}
 	}
 	return cp
-}
-
-func greedyEvalScore(levels []train.Level, pol *readout.Policy, ex *features.Extractor, maxSteps int) (wins int, totalReward float64, totalSteps int) {
-	for _, lvl := range levels {
-		b := lvl.Board
-		st := b.Start()
-		epR := 0.0
-		steps := 0
-		for step := 0; step < maxSteps; step++ {
-			x, err := ex.Extract(b, st)
-			if err != nil {
-				break
-			}
-			legal := train.Legal(b, st)
-			if len(legal) == 0 {
-				epR -= 10
-				break
-			}
-			probs, err := pol.Probs(x, legal)
-			if err != nil {
-				break
-			}
-			best := legal[0]
-			for _, a := range legal {
-				if probs[a] > probs[best] {
-					best = a
-				}
-			}
-			next, moved, err := b.Step(st, best)
-			if err != nil {
-				break
-			}
-			steps++
-			if !moved {
-				epR -= 2
-			} else {
-				epR -= 1
-			}
-			st = next
-			if b.Won(st) {
-				epR += 100
-				wins++
-				break
-			}
-			if b.Deadlocked(st) {
-				epR -= 10
-				break
-			}
-		}
-		totalReward += epR
-		totalSteps += steps
-	}
-	return wins, totalReward, totalSteps
 }

@@ -72,6 +72,16 @@ go run ./cmd/fly web -addr :8080
 Buka `http://localhost:8080` untuk mengakses tab **Main Sendiri**, **Model Bermain**,
 **Cara ML Belajar**, dan **Evaluasi (5 Indikator)**.
 
+Training dan evaluasi di web memakai kode yang sama dengan terminal: `fly web` menjalankan
+`train.Trainer` (yang juga dipakai `fly train`) dan `eval.RunSuite` (yang juga dipakai
+`fly eval`). Nilai awal form diambil dari `configs/default.json` (atau `-config`), termasuk
+`shaping_scale`, normalisasi fitur, `batch_episodes`, `entropy_coef`, temperatur, dan
+`max_state_visits`. Mode connectome di web juga memakai `connectome_ticks`,
+`feature_windows`, `stimulus_current`, dan `neuron_threshold` dari config. Dengan seed,
+level, dan parameter yang sama, metrik tiap episode di web identik dengan `fly train`
+(dijaga oleh `TestWebTrainingMatchesCLITrainer`). Perbedaannya hanya tampilan: web
+mengirim tiap episode lewat SSE dan bisa dihentikan di tengah jalan.
+
 ## Reinforcement Learning
 
 Project ini menggunakan **on-policy REINFORCE** untuk melatih policy linear pada
@@ -93,12 +103,20 @@ Pada setiap langkah:
 - Langkah legal yang memindahkan pemain ke state baru mendapat reward `-1`.
 - Menyelesaikan level memberikan reward tambahan `+100`.
 - Deadlock atau loop state berulang memberikan penalti tambahan `-10` dan mengakhiri episode.
+  Sebuah episode dianggap loop ketika satu state dikunjungi `max_state_visits` kali
+  (default config `50`). Aturan yang sama dipakai saat training, `fly eval`, baseline acak,
+  dan evaluasi di web.
 - Episode yang mencapai batas langkah tanpa selesai ditandai sebagai timeout.
 
 Dengan demikian, agent didorong untuk menyelesaikan level dengan langkah sesedikit
-mungkin dan menghindari deadlock. Reward yang digunakan adalah reward episode yang
-dihasilkan oleh implementasi saat ini; tidak ada reward shaping tambahan dari file
-konfigurasi.
+mungkin dan menghindari deadlock.
+
+Selama training, `configs/default.json` juga mengaktifkan *potential-based reward shaping*
+(`shaping_scale`, default `2.0`): setiap langkah ditambah `γ·Φ(s') − Φ(s)` dengan
+`Φ(s) = −shaping_scale × jarak minimum box ke target`. Shaping ini tidak mengubah policy
+optimal dan hanya membantu training; `shaping_scale: 0` menonaktifkannya. Reward pada
+`fly eval` adalah reward lingkungan murni tanpa shaping, sehingga nilai reward evaluasi
+tidak langsung sebanding dengan reward training.
 
 ### State yang Diberikan kepada Agen
 
@@ -246,7 +264,9 @@ jaringan ringan dan pengambilan keputusan stochastic dapat diulang secara konsis
 ### Proses Evaluasi
 
 Evaluasi digunakan untuk mengukur kemampuan policy yang sudah dilatih tanpa mengubah
-parameternya. Sistem memuat checkpoint hasil training, menggunakan level dan
+parameternya. Hasilnya ditampilkan sebagai lima indikator: ringkasan teks di stderr pada
+`fly eval`, JSON lengkap di stdout dan `evaluation.json`, serta kartu di tab Evaluasi pada
+web. Sistem memuat checkpoint hasil training, menggunakan level dan
 konfigurasi jaringan yang dipilih, lalu menjalankan episode dari kondisi awal.
 Berbeda dari training, evaluasi tidak melakukan eksplorasi dan tidak memperbarui
 policy. Pada setiap kondisi, agent memilih aksi legal dengan probabilitas tertinggi,
@@ -278,6 +298,8 @@ Opsi tambahan pada `fly eval`:
 - `-convergence-window`: ukuran *rolling window* untuk deteksi konvergensi (`0` = otomatis).
 - `-convergence-tolerance`: toleransi stabilitas dalam persentase poin (default `5.0`).
 - `-save-report`: menyimpan laporan JSON ke `<output-dir>/evaluation.json` (default `true`).
+- `-max-state-visits`: batas kunjungan state sebelum dianggap loop (default dari config,
+  sama dengan training).
 - `-random-episodes` / `-random-only`: menambahkan atau menjalankan baseline kebijakan acak.
 
 Perbandingan antarhasil evaluasi hanya bermakna jika level, seed, jumlah neuron,
@@ -297,6 +319,8 @@ return. Illegal actions are excluded before softmax.
 
 ## Limitations
 
-The current version provides a lightweight network by default and small deterministic
-levels. Connectome mode requires the downloaded tables and a built `FLYGRAPH2` graph.
-Training metrics are execution outputs and are not pre-filled with experimental claims.
+The default network mode in `configs/default.json` is `connectome`, which requires a built
+`FLYGRAPH2` graph (`data/connectome/graph.bin` and `meta.json`; rebuild it with
+`fly download` and `fly build`). Use `-network-mode lightweight` for the seeded random LIF
+fallback. The built-in levels are small and deterministic. Training metrics are execution
+outputs and are not pre-filled with experimental claims.

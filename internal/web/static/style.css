@@ -600,7 +600,8 @@ code {
   margin-bottom: 6px;
 }
 
-.chart-svg { width: 100%; height: 185px; display: block; }
+.chart-svg { width: 100%; height: auto; aspect-ratio: 520 / 270; display: block; }
+.chart-svg text { font-family: inherit; }
 .dot-amber, .dot-emerald, .dot-red, .dot-sky {
   display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 3px;
 }
@@ -732,4 +733,12 @@ code {
   .grid-main, .charts-grid, .two-col { grid-template-columns: 1fr; }
   .eval-indicators { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .speed-control { margin-left: 0; }
+}
+
+.eval-desc {
+  display: block;
+  font-size: 0.78rem;
+  color: #94a3b8;
+  line-height: 1.3;
+  margin: 2px 0 6px;
 }
