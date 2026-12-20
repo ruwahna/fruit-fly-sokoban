@@ -18,11 +18,13 @@ value baseline learn.
 go test ./...
 go vet ./...
 go run ./cmd/fly games
+go run ./cmd/fly levels -levels all
 go run ./cmd/fly download -raw-dir data/raw
 go run ./cmd/fly build -raw-dir data/raw -graph-dir data/connectome
 go run ./cmd/fly features -level level01
 go run ./cmd/fly train -episodes 100 -output-dir results
 go run ./cmd/fly eval -output-dir results
+go run ./cmd/fly sweep -output-dir results/sweep
 go run ./cmd/fly play -output-dir results
 go run ./cmd/fly web -addr :8080
 ```
@@ -81,6 +83,70 @@ Training dan evaluasi di web memakai kode yang sama dengan terminal: `fly web` m
 level, dan parameter yang sama, metrik tiap episode di web identik dengan `fly train`
 (dijaga oleh `TestWebTrainingMatchesCLITrainer`). Perbedaannya hanya tampilan: web
 mengirim tiap episode lewat SSE dan bisa dihentikan di tengah jalan.
+
+### Studi Variasi Parameter (`fly sweep`)
+
+`fly sweep` melatih ulang model dari awal sambil mengubah **satu parameter per run** (parameter lain tetap
+dari config): `-learning-rates`, `-gammas` (discount factor), serta strategi eksplorasi
+`-entropy-coefs` dan `-temp-starts` (temperatur softmax). Setiap run dievaluasi dengan 5 indikator yang
+sama seperti `fly eval` (level evaluasi: `-eval-levels`, default `all`, sehingga level yang tidak ikut
+training dipakai untuk generalisasi). `-seeds 1,2,3` mengulang setiap nilai untuk beberapa seed, dan
+`-include-base` menambahkan satu run konfigurasi dasar. Hasil ditulis ke `sweep.csv` dan `sweep.json`
+(diperbarui setelah setiap run). Setiap run juga menyimpan `training.json`, `checkpoint.json`, dan
+`evaluation.json` di `<output-dir>/<param>_<nilai>/seed<k>/`; matikan dengan `-save-runs=false`.
+
+```text
+go run ./cmd/fly sweep -episodes 500 -learning-rates 0.001,0.01,0.05 -gammas 0.9,0.99 -seeds 1,2,3 -output-dir results/sweep
+```
+
+### Statistik Level (`fly levels`)
+
+`fly levels` mencetak JSON berisi ukuran papan, sel non-dinding, jumlah kotak, dan **langkah optimal**
+per level. Langkah optimal dihitung dengan BFS atas *state* (posisi pemain, posisi kotak), dengan aturan
+langkah yang sama dengan training. Angka ini menjadi acuan rasio efisiensi langkah di artikel.
+
+### Tabel dan Gambar Artikel (`script2/`)
+
+Rancangan tabel dan gambar ada di `docs/rancangan_grafik_tabel.md`. Skrip matplotlib di `script2/` membuat
+tabel dan gambarnya dari folder percobaan mana pun. Setiap percobaan disimpan di foldernya sendiri, sehingga
+eksperimen bisa diulang dengan konfigurasi lain lalu dibandingkan:
+
+```text
+bash script2/run_experiment.sh percobaan_a                          # train + eval + baseline acak + gambar
+bash script2/run_experiment.sh percobaan_b configs/percobaan_b.json  # konfigurasi lain, folder lain
+python script2/make_all.py results/percobaan_a                     # tabel + gambar → results/percobaan_a/figures/
+python script2/compare_experiments.py results/percobaan_a results/percobaan_b
+```
+
+Jumlah seed, model, dan nilai *sweep* diatur lewat variabel lingkungan (`SEEDS`, `MODELS`, `SWEEP=1`,
+`SWEEP_SEEDS`, `LEARNING_RATES`, `GAMMAS`, `ENTROPY_COEFS`, `TEMP_STARTS`, `TRAIN_FLAGS`); lihat
+`script2/README.md`. Run yang sudah memiliki `evaluation.json` dilewati, sehingga proses yang terputus bisa
+dilanjutkan. Folder hasil lama dari `scripts/reproduce.sh` juga bisa dibaca langsung.
+
+`training.json` kini menyimpan `raw_reward` (reward tanpa *potential-based shaping*, satu skala dengan
+reward evaluasi), dan `evaluation.json` menyimpan urutan aksi greedy (`actions`) per level untuk gambar
+lintasan agen.
+
+### Reproduksi Hasil Paper
+
+Seluruh angka, tabel, dan Gambar 2–4 pada naskah jurnal dapat direproduksi dengan seed 1 dan
+`configs/default.json`:
+
+```text
+bash scripts/reproduce.sh results/paper          # test, build, 4 konfigurasi (konektom, LW-64, LW-1024, acak)
+go run ./scripts/connectome_stats > results/paper/connectome_stats.json   # Tabel I & Gambar 4(b)
+python scripts/analyze.py results/paper          # summary.json, paper_check.md, figures/*.png
+```
+
+`paper_check.md` membandingkan setiap metrik hasil run dengan angka di naskah. Semua metrik
+deterministik; hanya waktu latih dan inferensi yang bergantung pada mesin.
+
+Split latih (level *seen*) dibaca dari nilai `level` di config, dan semua parameter lain juga
+diambil dari config yang sama. Gunakan `CONFIG=path/ke/config.json bash scripts/reproduce.sh <root>`
+untuk config lain; salinannya disimpan sebagai `<root>/config.json`. `analyze.py` membaca split
+dari `evaluation.json` hasil run, sehingga folder lama tetap dianalisis dengan split aslinya. Angka
+naskah memakai split `level01,level02,level03,level06,level10`; untuk split lain, kolom Naskah di
+`paper_check.md` hanya menjadi referensi dan tidak diberi tanda ✓/⚠.
 
 ## Reinforcement Learning
 
